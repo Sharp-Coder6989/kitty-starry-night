@@ -1,0 +1,1150 @@
+#language slang 2026
+// Starry Night for kitty.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// An original, from-scratch shader inspired by the "Starry Night" module of
+// After Dark. It contains no code or artwork from the original program or from
+// any other implementation. It only uses the custom shader API of kitty 0.49+.
+//
+// The effect is a pure function of the pixel position and the time, so it keeps
+// no state between frames. Every star, window and shooting star is derived from
+// an integer hash of its cell and of the "cycle" it is currently in.
+//
+// Install: save as <kitty config dir>/shaders/starry-night.slang and put
+//     custom_shaders starry-night
+// in kitty.conf.
+
+import kitty_custom_shader_types;
+
+// ===========================================================================
+// SETTINGS  -  what to show. Everything you will want to change is here.
+// Below this block there are fine tunables (timing, sizes, colors).
+// ===========================================================================
+
+// Overall brightness of everything this shader draws (0 = invisible).
+static const float BRIGHTNESS = 0.70;
+// Size of one "pixel" of the scene. 0 = choose from the window height,
+// otherwise a fixed multiplier (1, 2, 3 ...).
+static const float PIXEL_SCALE = 2.0;
+
+// Color palette, pick one by number (colors are linear RGB):
+//   0 = Original : cool white and pale blue
+//   1 = Windows  : blue stars and yellow windows, like the 2010 Windows revival
+//   2 = Amber    : warm white stars, orange windows
+//   3 = Green    : phosphor green, like an old terminal
+//   4 = Neon     : violet stars, pink windows, cyan flasher
+static const int PALETTE = 0;
+
+// Season, pick one by number. Each one is a layer that is drawn on top of the
+// normal night sky:
+//   0 = none
+//   1 = Christmas : a sleigh with two reindeer crosses the sky now and then
+//   2 = New Year  : fireworks go up all the time, a few at once
+//   3 = Valentine : something in the sky draws a glowing heart
+//   4 = Tanabata  : the Milky Way, and two stars that meet over a bridge of light
+//   5 = Tsukimi   : a big harvest moon with a rabbit on it, and pampas grass
+//   6 = Sakura    : cherry petals drift down
+//   7 = Halloween : bats, a witch on her broom, and a vampire
+static const int SEASON = 0;
+
+// Things in the sky, true = show, false = hide.
+static const bool SHOW_MOON = true;           // drifts across the sky, a new phase every round
+static const bool SHOW_SHOOTING_STAR = true;  // including the one that opens each round
+static const bool SHOW_PLANE = true;          // a distant aeroplane now and then
+static const bool SHOW_AURORA = true;         // rare, slow curtains of light
+static const bool SHOW_RAIN = true;           // rare, thin slanted streaks
+static const bool SHOW_FIREWORKS = true;      // rare, a small show far away
+static const bool SHOW_FLASHER = true;        // red light on top of the tall towers
+
+// Reactions to what you do.
+static const bool COMMAND_STAR = true;  // a shooting star when a command finishes (needs shell integration)
+static const bool CLICK_STAR = true;    // a star where you last clicked the left mouse button
+
+// Moon phase: 0 = new moon, 1 = full moon, -1 = a different phase every round.
+static const float MOON_PHASE = -1.0;
+
+// ===========================================================================
+// Tunables
+// ===========================================================================
+
+
+// Stars: at most one star per cell of STAR_CELL x STAR_CELL scene pixels.
+static const float STAR_CELL = 10.0;
+// Chance that a cell holds a star, scaled up near the top of the window.
+static const float STAR_DENSITY = 0.55;
+// How long a star stays before it moves elsewhere: STAR_LIFE_MIN plus up to
+// STAR_LIFE_SPAN seconds, each star with its own length. Shorter = busier sky.
+static const uint STAR_LIFE_MIN = 4u;
+static const uint STAR_LIFE_SPAN = 14u;
+// Fade in/out time of a star, in seconds.
+static const float STAR_FADE = 1.0;
+// How strongly stars shimmer (0 = steady light, 1 = flicker down to black).
+static const float STAR_TWINKLE = 0.5;
+
+// Skyline: height of the tallest buildings as a fraction of the window height.
+static const float BUILDING_MAX = 0.30;
+// How fast the skyline creeps left, in scene pixels per second.
+static const float PAN_SPEED = 0.2;
+// Chance that a window of a building can ever light up.
+static const float WINDOW_DENSITY = 0.70;
+
+// Average number of seconds between shooting stars (whole seconds).
+static const float SHOOTING_STAR_PERIOD = 18.0;
+
+// Build-up: the sky starts empty, the stars come first, then the windows light
+// up one by one. After a while everything fades out and starts over.
+// Length of one round in seconds, counted from when kitty started.
+// 0 = no build-up, the full scene is shown all the time.
+static const uint BUILDUP_PERIOD = 300u;
+// Fractions of a round: stars are complete at STARS_DONE, windows start at
+// WINDOWS_START and are complete at WINDOWS_DONE, the fade-out begins at FADE_START.
+static const float STARS_DONE = 0.10;
+static const float WINDOWS_START = 0.0;
+static const float WINDOWS_DONE = 0.15;
+static const float FADE_START = 0.93;
+// Seconds of empty dark sky at the start of a round, before its opening
+// shooting star. Only used when BUILDUP_PERIOD is not 0.
+static const float OPENING_DELAY = 3.0;
+
+// Rare visitors in the sky. Time is cut into slots, and every slot has a
+// chance that a visitor shows up somewhere inside it.
+// An aeroplane with blinking lights, crossing the sky in 40 to 70 seconds.
+static const uint PLANE_SLOT = 120u;        // seconds per slot
+static const float PLANE_CHANCE = 0.5;      // 0 = never. 0.5 = about one every 4 minutes
+// A UFO that darts across the sky and hovers in between, for about 10 seconds.
+static const uint UFO_SLOT = 60u;           // seconds per slot
+static const float UFO_CHANCE = 0.012;      // 0 = never. 0.012 = about one every 80 minutes
+                                            // (set 1.0 to see one every minute, for testing)
+
+// More sky events, same idea as the aeroplane and the UFO above.
+// Aurora: slow curtains of green light that turn violet higher up.
+static const uint AURORA_SLOT = 600u;       // seconds per slot
+static const float AURORA_CHANCE = 0.25;    // about once every 40 minutes, for 2 to 4 minutes
+// Rain: thin slanted streaks falling over the whole window.
+static const uint RAIN_SLOT = 600u;
+static const float RAIN_CHANCE = 0.20;      // about once every 50 minutes, for 1.5 to 3 minutes
+static const float RAIN_DENSITY = 0.35;     // how many columns have a drop (0 to 1)
+static const float RAIN_SLANT = 0.25;       // how much the streaks lean
+// Fireworks: a show far away, bursts every 3 seconds for about 40 seconds.
+static const uint FIREWORKS_SLOT = 900u;
+static const float FIREWORKS_CHANCE = 0.15; // about once every 100 minutes
+
+static const float MOON_RADIUS = 8.0;       // in scene pixels
+static const uint SANTA_SLOT = 120u;        // Christmas: how often the sleigh may come (seconds)
+static const float SANTA_CHANCE = 0.7;      // chance per slot
+static const uint VALENTINE_SLOT = 180u;    // Valentine: how often a heart may be drawn
+static const float VALENTINE_CHANCE = 1.0;  // chance per slot
+static const float HEART_SCALE = 1.3;       // size of the heart
+
+// Seasonal layers: how often they come, and a few sizes.
+static const float PETAL_DENSITY = 0.6;     // Sakura: how many columns have a petal (0 to 1)
+
+static const float3 AURORA_LOW = float3(0.20, 1.00, 0.50);
+static const float3 AURORA_HIGH = float3(0.70, 0.30, 1.00);
+static const float3 MOON_COLOR = float3(1.00, 0.95, 0.80);
+static const float3 RAIN_COLOR = float3(0.55, 0.65, 0.85);
+static const float3 FIREWORK_COLORS[4] = {
+    float3(1.00, 0.80, 0.30), float3(1.00, 0.30, 0.30), float3(0.30, 0.90, 1.00), float3(0.50, 1.00, 0.50) };
+
+// Multiplier applied while the active window shows the alternate screen
+// (vim, less, htop ...). 1 = no change, 0 = hide everything.
+static const float ALT_SCREEN_DIM = 0.35;
+
+static const float3 STAR_PALETTE[5] = {
+    float3(0.85, 0.90, 1.00), float3(0.55, 0.65, 1.00), float3(1.00, 0.90, 0.70),
+    float3(0.60, 1.00, 0.70), float3(0.80, 0.70, 1.00) };
+static const float3 WINDOW_PALETTE[5] = {
+    float3(0.80, 0.88, 1.00), float3(1.00, 0.70, 0.12), float3(1.00, 0.55, 0.15),
+    float3(0.30, 1.00, 0.40), float3(1.00, 0.45, 0.85) };
+static const float3 FLASHER_PALETTE[5] = {
+    float3(1.00, 0.10, 0.08), float3(1.00, 0.10, 0.08), float3(1.00, 0.10, 0.08),
+    float3(1.00, 0.30, 0.10), float3(0.20, 0.90, 1.00) };
+static const float3 SHOOTING_PALETTE[5] = {
+    float3(1.00, 0.80, 0.75), float3(1.00, 0.80, 0.75), float3(1.00, 0.85, 0.50),
+    float3(0.70, 1.00, 0.80), float3(1.00, 0.70, 1.00) };
+
+static const float3 STAR_TINT = STAR_PALETTE[PALETTE];
+static const float3 WINDOW_COLOR = WINDOW_PALETTE[PALETTE];
+static const float3 FLASHER_COLOR = FLASHER_PALETTE[PALETTE];
+static const float3 SHOOTING_STAR_COLOR = SHOOTING_PALETTE[PALETTE];
+
+// ---------------------------------------------------------------------------
+// Skyline layers, from the back (0) to the front (2)
+// ---------------------------------------------------------------------------
+
+static const int LAYERS = 3;
+static const float LAYER_SLOT[3] = { 64.0, 46.0, 34.0 };   // slot width, scene pixels
+static const float LAYER_HEIGHT[3] = { 1.0, 0.70, 0.45 };  // fraction of BUILDING_MAX
+static const float LAYER_PAN[3] = { 0.4, 0.7, 1.0 };       // relative pan speed
+static const float LAYER_LIGHT[3] = { 0.5, 0.75, 1.0 };    // window brightness (depth)
+
+// ---------------------------------------------------------------------------
+// Hashing
+// ---------------------------------------------------------------------------
+
+uint
+pcg(uint v) {
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+uint
+hash2(uint a, uint b) {
+    return pcg(a + pcg(b));
+}
+
+uint
+hash3(uint a, uint b, uint c) {
+    return pcg(a + pcg(b + pcg(c)));
+}
+
+// A float in [0, 1) from a hash.
+float
+rnd(uint h) {
+    return float(h >> 8) * (1.0 / 16777216.0);
+}
+
+// Another independent float in [0, 1) from the same hash, selected by k.
+float
+rnd(uint h, uint k) {
+    return rnd(pcg(h ^ (k * 2654435769u)));
+}
+
+// ---------------------------------------------------------------------------
+// Time cycles
+// ---------------------------------------------------------------------------
+
+// Every cell lives in its own repeating cycle of its own length and phase.
+struct Cycle {
+    uint n;        // number of the current cycle, changes the cell's random choices
+    float u;       // progress through the current cycle, [0, 1)
+    float period;  // length of the cycle in seconds
+};
+
+Cycle
+cycle_of(uint h, uint ts, float fr, uint min_period, uint span) {
+    uint period = min_period + pcg(h ^ 2776012211u) % span;
+    uint phase = pcg(h ^ 1674388885u) % period;
+    uint tt = ts + phase;
+    Cycle c;
+    c.n = tt / period;
+    c.u = (float(tt % period) + fr) / float(period);
+    c.period = float(period);
+    return c;
+}
+
+// Fades in from a, holds, fades out towards b. u, a and b are cycle progress.
+float
+envelope(float u, float a, float b, float fade_seconds, float period) {
+    float f = min(fade_seconds / period, 0.5 * (b - a));
+    return smoothstep(a, a + f, u) * (1.0 - smoothstep(b - f, b, u));
+}
+
+// ---------------------------------------------------------------------------
+// Stars
+// ---------------------------------------------------------------------------
+
+float3
+star_at(float2 p, float U, float H, uint ts, float fr, float growth) {
+    float cell_size = STAR_CELL * U;
+    float2 cell = floor(p / cell_size);
+    uint cx = uint(int(cell.x));
+    uint cy = uint(int(cell.y));
+    uint h = hash2(cx, cy);
+    Cycle c = cycle_of(h, ts, fr, STAR_LIFE_MIN, STAR_LIFE_SPAN);
+    uint hn = hash2(h, c.n);
+
+    // More stars towards the top of the window than near the ground.
+    float fy = saturate((cell.y + 0.5) * cell_size / H);
+    float density = STAR_DENSITY * lerp(0.15, 1.9, fy * fy);
+    if (rnd(hn, 0u) > density) return float3(0.0);
+
+    // The star sits on a pixel of the scene grid somewhere inside its cell,
+    // and moves to a new spot every cycle.
+    float2 origin = cell * cell_size +
+                    float2(floor(rnd(hn, 1u) * STAR_CELL), floor(rnd(hn, 2u) * STAR_CELL)) * U;
+    if (!(all(p >= origin) && all(p < origin + U))) return float3(0.0);
+
+    float env = envelope(c.u, 0.0, 1.0, STAR_FADE, c.period);
+    // Every cell joins in at its own fixed point of the build-up.
+    env *= saturate((growth - rnd(h, 9u)) * 20.0);
+    // Quick shimmer, a new random brightness ten times a second.
+    uint tick = ts * 10u + uint(fr * 10.0);
+    env *= lerp(1.0, rnd(hash2(h, tick)), STAR_TWINKLE);
+    float3 col = STAR_TINT * float3(0.85 + 0.15 * rnd(hn, 3u), 0.85 + 0.15 * rnd(hn, 4u), 0.85 + 0.15 * rnd(hn, 5u));
+    float mag = 0.55 + 0.45 * rnd(hn, 6u);
+    return col * (mag * env);
+}
+
+// ---------------------------------------------------------------------------
+// Shooting stars
+// ---------------------------------------------------------------------------
+
+// One shooting star, described by the hash h, lt seconds after it started.
+float3
+streak(float2 p, float U, float W, float H, uint h, float lt) {
+    float dur = 0.35 + 0.70 * rnd(h, 1u);          // seconds the head travels
+    if (lt < 0.0 || lt > dur + 0.5) return float3(0.0);
+
+    float2 start = float2(rnd(h, 3u) * W, H * (0.40 + 0.55 * rnd(h, 4u)));
+    float ang = 0.1 + 0.5 * rnd(h, 5u);
+    float sgn = rnd(h, 6u) < 0.5 ? -1.0 : 1.0;
+    float2 dir = float2(sgn * cos(ang), -sin(ang));
+    float speed = (500.0 + 900.0 * rnd(h, 7u)) * U;
+
+    float run = min(lt, dur);
+    float2 head = start + dir * (speed * run);
+    float len = min(speed * run, speed * 0.18);
+    float2 tail = head - dir * len;
+
+    float2 ab = head - tail;
+    float s = saturate(dot(p - tail, ab) / max(dot(ab, ab), 0.001));
+    float dist = length(p - (tail + ab * s));
+
+    float fade = 1.0 - saturate((lt - dur) / 0.5);
+    float line = (1.0 - smoothstep(0.2 * U, 1.4 * U, dist)) * s * s;
+    return SHOOTING_STAR_COLOR * (line * fade);
+}
+
+float3
+shooting_star(float2 p, float U, float W, float H, uint ts, float fr) {
+    // Every round of the build-up opens with one shooting star across the
+    // empty sky, OPENING_DELAY seconds after the round has begun. No other
+    // shooting star shows up until the sky has started to fill.
+    if (BUILDUP_PERIOD > 0u) {
+        uint rp = max(BUILDUP_PERIOD, 1u);
+        float rt = float(ts % rp) + fr;
+        if (rt < OPENING_DELAY + 5.0) {
+            return streak(p, U, W, H, hash2(ts / rp, 4242u), rt - OPENING_DELAY);
+        }
+    }
+
+    // Otherwise, now and then, at a random time within each period.
+    uint P = uint(SHOOTING_STAR_PERIOD);
+    uint h = hash2(ts / P, 9001u);
+    if (rnd(h, 0u) > 0.85) return float3(0.0);
+    float t0 = rnd(h, 2u) * (float(P) - 3.0);      // start, seconds into this period
+    return streak(p, U, W, H, h, float(ts % P) + fr - t0);
+}
+
+// ---------------------------------------------------------------------------
+// Aeroplane and UFO
+// ---------------------------------------------------------------------------
+
+// A distant aeroplane: a red and a green light, and a white strobe between them.
+float3
+airplane(float2 p, float U, float W, float H, uint ts, float fr) {
+    if (PLANE_CHANCE <= 0.0) return float3(0.0);
+    uint slot = max(PLANE_SLOT, 1u);
+    uint h = hash2(ts / slot, 31337u);
+    if (rnd(h, 0u) > PLANE_CHANCE) return float3(0.0);
+
+    float dur = 40.0 + 30.0 * rnd(h, 1u);
+    float t0 = rnd(h, 2u) * max(float(slot) - dur, 0.0);
+    float lt = float(ts % slot) + fr - t0;
+    if (lt < 0.0 || lt > dur) return float3(0.0);
+
+    float u = lt / dur;
+    float flip = rnd(h, 3u) < 0.5 ? 1.0 : 0.0;
+    float x = lerp(lerp(-0.05, 1.05, u), lerp(1.05, -0.05, u), flip) * W;
+    float y = H * (0.50 + 0.38 * rnd(h, 4u)) + (u - 0.5) * H * 0.10 * (rnd(h, 5u) * 2.0 - 1.0);
+
+    // Offset from the plane in scene pixels.
+    float2 g = floor(p / U) - floor(float2(x, y) / U);
+    float3 c = float3(0.0);
+    if (g.y == 0.0) {
+        if (g.x == -2.0) c = float3(1.0, 0.10, 0.10) * 0.7;
+        if (g.x == 2.0) c = float3(0.10, 1.0, 0.25) * 0.6;
+        if (g.x == 0.0) c = float3(1.0) * step(frac(lt * 0.8), 0.12);
+    }
+    return c;
+}
+
+float2
+ufo_waypoint(uint h, uint k, float W, float H) {
+    return float2(W * (0.10 + 0.80 * rnd(h, 10u + k)), H * (0.42 + 0.43 * rnd(h, 20u + k)));
+}
+
+// The pixels of a small saucer. g is the offset from its centre in scene
+// pixels, lt is a clock for the running lights.
+float3
+saucer(float2 g, float lt) {
+    int gx = int(g.x);
+    int gy = int(g.y);
+    float3 c = float3(0.0);
+    if (gy == 2 && abs(gx) <= 1) c = float3(0.70, 1.0, 0.90);        // top of the dome
+    if (gy == 1 && abs(gx) <= 2) c = float3(0.55, 0.90, 0.80);       // dome
+    if (gy == 0 && abs(gx) <= 4) c = float3(0.65, 0.72, 0.80);       // hull
+    if (gy == -1 && abs(gx) <= 3) c = float3(0.40, 0.45, 0.55);      // underside
+    // Three lights on the hull, one of them bright at a time, running around.
+    if (gy == 0 && (gx == -3 || gx == 0 || gx == 3)) {
+        int lit = int(lt * 5.0) % 3;
+        int me = (gx + 3) / 3;
+        c = (lit == me) ? float3(1.0, 0.85, 0.30) : float3(0.30, 0.25, 0.10);
+    }
+    return c;
+}
+
+// A small flying saucer. It darts to a spot, hovers, darts again, and fades away.
+float3
+ufo(float2 p, float U, float W, float H, uint ts, float fr) {
+    if (UFO_CHANCE <= 0.0) return float3(0.0);
+    uint slot = max(UFO_SLOT, 1u);
+    uint h = hash2(ts / slot, 777u);
+    if (rnd(h, 0u) > UFO_CHANCE) return float3(0.0);
+
+    float dur = 10.0;
+    float t0 = rnd(h, 1u) * max(float(slot) - dur, 0.0);
+    float lt = float(ts % slot) + fr - t0;
+    if (lt < 0.0 || lt > dur) return float3(0.0);
+
+    // Four waypoints, three hops. Each hop is a quick dart and then a hover.
+    float seg = lt / (dur / 3.0);
+    uint i = uint(min(int(seg), 2));
+    float u = seg - float(i);
+    float2 pos = lerp(ufo_waypoint(h, i, W, H), ufo_waypoint(h, i + 1u, W, H), smoothstep(0.0, 0.35, u));
+    pos.y += sin(lt * 7.0) * 1.5 * U;
+
+    float vis = smoothstep(0.0, 0.6, lt) * (1.0 - smoothstep(dur - 0.6, dur, lt));
+
+    float2 g = floor(p / U) - floor(pos / U);
+    return saucer(g, lt) * vis;
+}
+
+// ---------------------------------------------------------------------------
+// Skyline
+// ---------------------------------------------------------------------------
+
+struct LayerResult {
+    bool inside;   // the pixel is inside a building of this layer
+    float3 light;  // lit window color if so
+    float3 flash;  // blinking tower light
+};
+
+LayerResult
+eval_layer(int layer, float2 p, float U, float H, uint ts, float fr, float tsec, float growth) {
+    LayerResult r;
+    r.inside = false;
+    r.light = float3(0.0);
+    r.flash = float3(0.0);
+
+    float slot_w = LAYER_SLOT[layer] * U;
+    float x = p.x + floor(tsec * LAYER_PAN[layer] * PAN_SPEED * U);
+    float slot_f = floor(x / slot_w);
+    uint slot = uint(int(slot_f));
+    uint bh = hash3(slot, uint(layer), 77u);
+
+    // Some slots stay empty, which gives the skyline its gaps.
+    if (rnd(bh, 1u) < 0.12) return r;
+
+    float w = floor(slot_w * (0.55 + 0.40 * rnd(bh, 2u)) / U) * U;
+    float off = floor(rnd(bh, 3u) * (slot_w - w) / U) * U;
+    float xl = x - slot_f * slot_w - off;   // x inside the building
+
+    float rh = rnd(bh, 4u);
+    bool tower = rnd(bh, 5u) < 0.06;
+    float max_h = BUILDING_MAX * H * LAYER_HEIGHT[layer];
+    float frac_h = tower ? (0.75 + 0.25 * rh) : (rh * rh * 0.8);
+    float hgt = floor(max(8.0 * U, frac_h * max_h) / U) * U;
+
+    float yl = p.y;   // the ground is the bottom of the window
+
+    if (xl >= 0.0 && xl < w && yl < hgt) {
+        r.inside = true;
+
+        // Windows: a grid of 2x2 scene pixel windows below the roof.
+        float style = floor(rnd(bh, 7u) * 3.0);
+        float col_pitch = (3.0 + style) * U;
+        float row_pitch = 4.0 * U;
+        float mx = xl - 2.0 * U;
+        float my = (hgt - 3.0 * U) - yl;
+        if (mx >= 0.0 && my >= 0.0) {
+            float wx = floor(mx / col_pitch);
+            float wy = floor(my / row_pitch);
+            float lx = mx - wx * col_pitch;
+            float ly = my - wy * row_pitch;
+            if (lx < 2.0 * U && ly < 2.0 * U && 4.0 * U + wx * col_pitch <= w) {
+                uint wh = hash3(uint(int(wx)), uint(int(wy)), bh);
+                if (rnd(wh, 0u) < WINDOW_DENSITY) {
+                    Cycle c = cycle_of(wh, ts, fr, 10u, 50u);
+                    uint hn = hash2(wh, c.n);
+                    if (rnd(hn, 0u) < 0.80) {
+                        float a = rnd(hn, 1u) * 0.5;
+                        float b = min(a + 0.35 + rnd(hn, 2u) * 0.40, 1.0);
+                        float e = envelope(c.u, a, b, 0.8, c.period);
+                        float join = saturate((growth - rnd(wh, 9u)) * 20.0);
+                        r.light = WINDOW_COLOR * (e * LAYER_LIGHT[layer] * join);
+                    }
+                }
+            }
+        }
+    }
+
+    // Blinking light above the roof of the tall towers in the back layer.
+    if (SHOW_FLASHER && layer == 0 && tower) {
+        float d = length(float2(xl - 0.5 * w, yl - hgt - 1.0 * U));
+        float blink = step(0.5, frac((float(ts % 17u) + fr) / 1.7 + rnd(bh, 8u)));
+        r.flash = FLASHER_COLOR * (blink * (1.0 - smoothstep(1.2 * U, 2.2 * U, d)));
+    }
+
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Sky events: aurora, rain, fireworks
+// ---------------------------------------------------------------------------
+
+// A visitor that may turn up in a time slot, see make_event().
+struct Event {
+    bool active;   // is it on right now
+    float lt;      // seconds since it started
+    float dur;     // how long it lasts
+    uint h;        // hash that decides its details
+};
+
+// Time is cut into slots of slot_s seconds. In each slot there is a chance that
+// the event happens, at a random time inside the slot, for dur_min plus up to
+// dur_span seconds.
+Event
+make_event(uint ts, float fr, uint slot_s, float chance, float dur_min, float dur_span, uint salt) {
+    Event e;
+    e.active = false;
+    e.lt = 0.0;
+    e.dur = 1.0;
+    e.h = 0u;
+    if (chance <= 0.0) return e;
+    uint slot = max(slot_s, 1u);
+    uint h = hash2(ts / slot, salt);
+    if (rnd(h, 0u) > chance) return e;
+    float dur = min(dur_min + dur_span * rnd(h, 1u), float(slot));
+    float t0 = rnd(h, 2u) * max(float(slot) - dur, 0.0);
+    float lt = float(ts % slot) + fr - t0;
+    e.active = lt >= 0.0 && lt <= dur;
+    e.lt = lt;
+    e.dur = dur;
+    e.h = h;
+    return e;
+}
+
+// Fades in and out over the given number of seconds.
+float
+event_env(Event e, float fade) {
+    return smoothstep(0.0, fade, e.lt) * (1.0 - smoothstep(e.dur - fade, e.dur, e.lt));
+}
+
+// Smooth 1D noise in [0, 1].
+float
+vnoise(float x, uint seed) {
+    float i = floor(x);
+    float f = x - i;
+    f = f * f * (3.0 - 2.0 * f);
+    uint a = uint(int(i));
+    return lerp(rnd(hash2(a, seed)), rnd(hash2(a + 1u, seed)), f);
+}
+
+// Curtains of green light that turn violet higher up, swaying slowly.
+float3
+aurora(float2 p, float H, float U, float lt, float env, uint h) {
+    float x = p.x / U;
+    float off = rnd(h, 5u) * 100.0;
+    float n1 = vnoise(x / 90.0 + lt * 0.05 + off, 11u);
+    float n2 = vnoise(x / 40.0 - lt * 0.08 + off, 12u);
+    float base = H * (0.52 + 0.20 * (0.6 * n1 + 0.4 * n2));   // lower edge of the curtain
+    float dy = (p.y - base) / H;
+    if (dy < 0.0 || dy > 0.5) return float3(0.0);
+    float ray = 0.45 + 0.55 * vnoise(x / 3.0 + lt * 0.6 + off, 13u);   // vertical streaks
+    float prof = smoothstep(0.0, 0.015, dy) * exp(-dy * 9.0);
+    float3 col = lerp(AURORA_LOW, AURORA_HIGH, saturate(dy * 4.0));
+    return col * (prof * ray * env * 0.40);
+}
+
+// Rain: thin slanted streaks falling over the whole window.
+float3
+rain(float2 p, float U, float H, float lt, float env) {
+    float colw = 3.0 * U;
+    float2 q = float2(p.x + p.y * RAIN_SLANT, p.y);
+    float cx = floor(q.x / colw);
+    float3 acc = float3(0.0);
+    for (uint layer = 0u; layer < 2u; layer++) {
+        uint hc = hash3(uint(int(cx)), layer, 5150u);
+        if (rnd(hc, 0u) > RAIN_DENSITY) continue;
+        float speed = (240.0 + 260.0 * rnd(hc, 1u)) * U;
+        float len = (7.0 + 9.0 * rnd(hc, 2u)) * U;
+        float cyc = H + len;
+        float head = cyc - frac((lt * speed + rnd(hc, 3u) * cyc) / cyc) * cyc;
+        float k = (q.y - head) / len;
+        if (k < 0.0 || k > 1.0) continue;
+        // One pixel wide inside its column.
+        float ox = floor((q.x - cx * colw) / U);
+        if (ox != floor(rnd(hc, 4u) * 3.0)) continue;
+        acc += RAIN_COLOR * ((1.0 - k) * 0.55);
+    }
+    return acc * env;
+}
+
+// A show of fireworks far away: a new burst every 3 seconds, each one a ring of
+// sparks that spreads, sags and fades.
+float3
+burst(float2 p, float U, float W, float H, float age, uint hb) {
+    float life = 2.2;
+    if (age < 0.0 || age > life) return float3(0.0);
+    float2 c = float2(W * (0.10 + 0.80 * rnd(hb, 0u)), H * (0.45 + 0.40 * rnd(hb, 1u)));
+    float R = 10.0 + 8.0 * rnd(hb, 2u);   // final radius in scene pixels
+    if (length(p - c) > (R + 12.0) * U * 1.2) return float3(0.0);
+
+    float3 col = FIREWORK_COLORS[hb % 4u];
+    float r = R * (1.0 - exp(-age * 3.2));
+    float fall = 2.0 * age * age;
+    float fade = pow(saturate(1.0 - age / life), 1.5);
+    float2 g = floor(p / U);
+    float2 c0 = floor(c / U);
+    float3 acc = float3(0.0);
+    for (uint s = 0u; s < 36u; s++) {
+        float a = 6.2831853 * (float(s) + 0.4 * rnd(hb, 10u + s)) / 36.0;
+        float rr = r * (0.40 + 0.60 * rnd(hb, 100u + s));   // sparks at different distances, like a ball
+        float2 dir = float2(cos(a), sin(a));
+        // The spark itself, and two dimmer pixels behind it as its trail.
+        for (uint tr = 0u; tr < 3u; tr++) {
+            float back = 1.0 - 0.10 * float(tr);
+            float2 sp = floor(c0 + dir * (rr * back) + float2(0.0, -fall * back * back));
+            if (all(g == sp)) acc += col * (fade * (1.0 - 0.35 * float(tr)));
+        }
+    }
+    // A short white flash where it goes off.
+    if (age < 0.12 && all(g == c0)) acc += float3(1.0);
+    return acc;
+}
+
+float3
+fireworks(float2 p, float U, float W, float H, float lt, uint h) {
+    float interval = 3.0;
+    float k = floor(lt / interval);
+    float age = lt - k * interval;
+    return burst(p, U, W, H, age, hash2(h, uint(k) + 100u));
+}
+
+// New Year: a burst every 0.8 seconds, so two or three are in the sky at once.
+// The pattern repeats every hour, and 3600 is a whole number of 0.8 s steps,
+// so the join cannot be seen.
+float3
+new_year_fireworks(float2 p, float U, float W, float H, uint ts, float fr) {
+    float interval = 0.8;
+    float tt = float(ts % 3600u) + fr;
+    float k0 = floor(tt / interval);
+    float3 acc = float3(0.0);
+    for (int j = 0; j < 4; j++) {
+        float k = k0 - float(j);
+        float age = tt - k * interval;
+        uint n = uint(k + 4500.0) % 4500u;
+        acc += burst(p, U, W, H, age, hash2(0x4E59u, n + 100u));
+    }
+    return acc;
+}
+
+// The moon. ph is how far the round has got (0 to 1), the moon drifts across
+// the sky as it grows. vis fades it in and out together with the stars.
+float3
+moon(float2 p, float U, float W, float H, float ph, uint round_n, float vis) {
+    float R = MOON_RADIUS;
+    float2 c = float2(lerp(0.88, 0.62, ph) * W, H * (0.60 + 0.22 * sin(3.14159265 * ph)));
+    float2 g = floor(p / U) - floor(c / U);   // scene pixels from the centre
+    float dist = length(g);
+    if (dist > R * 2.4) return float3(0.0);
+    float phase = MOON_PHASE >= 0.0 ? MOON_PHASE : 0.15 + 0.85 * rnd(hash2(round_n, 2024u));
+    float lit = 0.0;
+    if (dist < R) {
+        // The dark part is a second disk of the same size, slid to the right.
+        float off = phase * 2.0 * R;
+        lit = length(g - float2(off, 0.0)) < R ? 0.07 : 1.0;   // a faint earthshine
+    } else {
+        lit = 0.10 * (1.0 - smoothstep(R, R * 2.4, dist));      // a soft glow around it
+    }
+    return MOON_COLOR * (lit * vis);
+}
+
+// A shooting star for a command that has just finished.
+float3
+command_star(float2 p, float U, float W, float H, uint ts, float fr, float running, float age) {
+    if (!COMMAND_STAR) return float3(0.0);
+    if (running > 0.5 || age < 0.0) return float3(0.0);
+    float t_event = float(ts) + fr - age;   // when it finished, the same on every frame
+    uint h = hash2(uint(max(t_event, 0.0)), 5555u);
+    return streak(p, U, W, H, h, age);
+}
+
+// A star that stays where the left mouse button was last pressed. kitty does
+// not say when the click happened, so the star flashes every 5 seconds instead:
+// it lights up at once with a long cross and then fades down to a faint glow.
+// While the button is held down it stays big and bright.
+float3
+click_star(float2 p, float U, float2 vp, float4 mouse_pos, float held, float tt) {
+    float2 uv = mouse_pos.zw;
+    if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return float3(0.0);
+    float2 a = abs(floor(p / U) - floor(uv * vp / U));
+    float flash = exp(-frac(tt / 5.0) * 4.0);   // 1 at the instant of the flash, then fading
+    float arm = held > 0.5 ? 8.0 : 3.0 + 5.0 * flash;
+    float level = held > 0.5 ? 1.3 : 0.25 + 0.75 * flash;
+    float v = 0.0;
+    if (a.x == 0.0 && a.y == 0.0) v = 1.0;
+    else if ((a.x == 0.0 || a.y == 0.0) && max(a.x, a.y) <= arm) v = 0.8 * (1.0 - max(a.x, a.y) / (arm + 1.0));
+    else if (a.x == 1.0 && a.y == 1.0) v = 0.35 * (0.4 + 0.6 * flash);
+    return STAR_TINT * (v * level * 1.2);
+}
+
+// ---------------------------------------------------------------------------
+// Seasonal visitors
+// ---------------------------------------------------------------------------
+
+// A sleigh pulled by two reindeer, 32 columns by 9 rows, the left-most column
+// is the highest bit. One mask for the gold parts and one for the red ones
+// (the sack and the nose of the reindeer in front).
+static const uint SANTA_BODY[9] = {
+    0x00000a05u, 0x00000402u, 0x00000e07u, 0x07801e0eu, 0x0fc0f87cu,
+    0x3fe1f8fcu, 0x7ff5f8fcu, 0xfff954aau, 0xc01a8b45u };
+static const uint SANTA_RED[9] = {
+    0x00000000u, 0x03000000u, 0x07800000u, 0x00000001u, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u };
+
+// Christmas: the sleigh crosses the sky, bobbing a little, leaving sparkles.
+float3
+santa(float2 p, float U, float W, float H, uint ts, float fr) {
+    Event e = make_event(ts, fr, SANTA_SLOT, SANTA_CHANCE, 25.0, 10.0, 2512u);
+    if (!e.active) return float3(0.0);
+
+    float u = e.lt / e.dur;
+    bool left = rnd(e.h, 3u) < 0.5;
+    float x0 = lerp(-70.0 * U, W + 2.0 * U, left ? 1.0 - u : u);
+    float y0 = H * (0.52 + 0.30 * rnd(e.h, 4u)) + sin(e.lt * 2.2) * 2.0 * U;
+    float2 g = floor(p / U) - floor(float2(x0, y0) / U);
+
+    // Local column: 0 at the back of the sleigh, 31 at the nose of the front deer.
+    int lx = int(left ? 31.0 - g.x : g.x);
+    int row = 8 - int(g.y);
+    float3 c = float3(0.0);
+    if (lx >= 0 && lx < 32 && row >= 0 && row < 9) {
+        uint bit = 31u - uint(lx);
+        if (((SANTA_BODY[row] >> bit) & 1u) != 0u) c = float3(1.0, 0.85, 0.50) * 0.9;
+        if (((SANTA_RED[row] >> bit) & 1u) != 0u) c = float3(1.0, 0.12, 0.12);
+    }
+    // A trail of sparkles behind the sleigh that thins out.
+    if (lx < 0 && lx > -40 && g.y >= 0.0 && g.y <= 8.0) {
+        float fade = 1.0 + float(lx) / 40.0;
+        float2 cell = floor(p / U);
+        uint tb = uint(e.lt * 8.0);
+        uint hs = hash3(uint(int(cell.x) + 4096), uint(int(cell.y) + 4096), tb + 6000u);
+        if (rnd(hs, 0u) < 0.12 * fade) c = lerp(float3(1.0, 0.85, 0.40), float3(1.0), rnd(hs, 1u)) * fade;
+    }
+    return c * event_env(e, 1.0);
+}
+
+// A point on the outline of a heart. f goes 0 to 1 once around, starting and
+// ending at the bottom tip. Result is in scene pixels from the middle.
+float2
+heart_point(float f) {
+    float t = 3.14159265 * (1.0 + 2.0 * f);
+    float s = sin(t);
+    return float2(16.0 * s * s * s,
+                  13.0 * cos(t) - 5.0 * cos(2.0 * t) - 2.0 * cos(3.0 * t) - cos(4.0 * t)) * HEART_SCALE;
+}
+
+// Valentine: a saucer comes in, draws a heart with a trail of light, flies off,
+// and the heart glows for a while before it fades.
+float3
+valentine(float2 p, float U, float W, float H, uint ts, float fr) {
+    Event e = make_event(ts, fr, VALENTINE_SLOT, VALENTINE_CHANCE, 24.0, 0.0, 1402u);
+    if (!e.active) return float3(0.0);
+    float lt = e.lt;
+
+    float2 ctr = floor(float2(W * (0.30 + 0.40 * rnd(e.h, 3u)), H * 0.58) / U);
+    float2 g = floor(p / U) - ctr;
+    float3 pink = float3(1.0, 0.30, 0.52);
+    float3 acc = float3(0.0);
+
+    const float T0 = 3.0;    // drawing starts
+    const float T1 = 11.0;   // drawing ends
+    const float N = 220.0;   // points along the outline
+    float glow = lt > T1 ? 0.80 + 0.20 * sin((lt - T1) * 4.0) : 1.0;
+    float out_fade = 1.0 - smoothstep(19.0, 24.0, lt);
+
+    if (abs(g.x) < 32.0 * HEART_SCALE + 2.0 && abs(g.y + 4.0 * HEART_SCALE) < 22.0 * HEART_SCALE + 2.0) {
+        float drawn = saturate((lt - T0) / (T1 - T0));
+        int count = int(drawn * N);
+        for (int s = 0; s <= 220; s++) {
+            if (s > count) break;
+            float2 q = floor(heart_point(float(s) / N));
+            if (all(g == q)) {
+                float age = lt - (T0 + (T1 - T0) * float(s) / N);
+                float b = 0.55 + 0.45 * exp(-age * 2.0);
+                acc = max(acc, lerp(pink, float3(1.0, 0.85, 0.9), exp(-age * 2.5)) * b);
+            }
+        }
+    }
+    acc *= glow * out_fade;
+
+    // The saucer: it flies in, follows the pen, then flies away.
+    float2 tip = heart_point(0.0);
+    float2 pos;
+    if (lt < T0) {
+        float2 from = tip + float2(-0.35 * W / U, 0.40 * H / U);
+        pos = lerp(from, tip, smoothstep(0.0, T0, lt));
+    } else if (lt <= T1) {
+        pos = heart_point((lt - T0) / (T1 - T0));
+    } else {
+        float2 to = tip + float2(0.45 * W / U, 0.45 * H / U);
+        pos = lerp(tip, to, smoothstep(T1, T1 + 4.0, lt));
+    }
+    pos += float2(0.0, 3.0);   // the saucer rides above the pen
+    float vis = smoothstep(0.0, 0.6, lt) * (1.0 - smoothstep(T1 + 3.0, T1 + 4.0, lt));
+    if (vis > 0.0) {
+        float2 gs = g - floor(pos);
+        acc += saucer(gs, lt) * vis;
+    }
+    return acc;
+}
+
+// ---------------------------------------------------------------------------
+// More seasons: Tanabata, Tsukimi, Sakura, Halloween
+// ---------------------------------------------------------------------------
+
+// Is the pixel at column lx of a sprite row lit? Column 0 is the highest bit.
+bool
+spr(uint row, int lx) {
+    return lx >= 0 && lx < 32 && ((row >> (31u - uint(lx))) & 1u) != 0u;
+}
+
+// Tanabata: the Milky Way runs diagonally across the sky, made of many faint
+// stars. Two bright stars sit on either side of it, and now and then a bridge
+// of light is laid from one to the other, dot by dot, before it fades again.
+float3
+tanabata(float2 p, float U, float W, float H, uint ts, float fr, float vis) {
+    float tw = float(ts % 10u) + fr;   // repeats every 10 s, so the shimmer has no seam
+    float u = p.x / W;
+    float wob = (vnoise(u * 3.0, 71u) - 0.5) * 0.10 * H;
+    float centre = H * (0.38 + 0.50 * u) + wob;
+    float d = (p.y - centre) / U;                       // distance from the middle of the band, scene pixels
+    float width = 22.0 + 8.0 * vnoise(u * 5.0, 72u);
+    float dens = exp(-(d * d) / (2.0 * width * width));
+    float lane = 0.55 + 0.45 * vnoise(u * 14.0 + d * 0.02, 73u);   // dark lanes
+    float3 acc = float3(0.55, 0.60, 0.95) * (dens * lane * 0.10);
+
+    float2 cell = floor(p / U);
+    uint hs = hash2(uint(int(cell.x) + 8192), uint(int(cell.y) + 8192) + 777u);
+    if (rnd(hs, 0u) < 0.30 * dens * lane) {
+        float tw1 = 0.7 + 0.3 * sin(tw * 1.2566 + rnd(hs, 2u) * 6.2832);
+        acc += float3(0.85, 0.90, 1.0) * ((0.3 + 0.7 * rnd(hs, 1u)) * tw1 * 0.9);
+    }
+
+    // The two bright stars, one on each side of the band.
+    float ua = 0.30;
+    float ub = 0.68;
+    float2 A = float2(ua * W, H * (0.38 + 0.50 * ua) + (vnoise(ua * 3.0, 71u) - 0.5) * 0.10 * H + 38.0 * U);
+    float2 B = float2(ub * W, H * (0.38 + 0.50 * ub) + (vnoise(ub * 3.0, 71u) - 0.5) * 0.10 * H - 38.0 * U);
+    float2 ga = abs(cell - floor(A / U));
+    float2 gb = abs(cell - floor(B / U));
+    float breathe = 0.80 + 0.20 * sin(tw * 1.2566);
+    float sa = (ga.x == 0.0 && ga.y == 0.0) ? 1.6 : (((ga.x == 0.0 || ga.y == 0.0) && max(ga.x, ga.y) <= 5.0) ? 1.1 / max(ga.x, ga.y) : 0.0);
+    float sb = (gb.x == 0.0 && gb.y == 0.0) ? 1.6 : (((gb.x == 0.0 || gb.y == 0.0) && max(gb.x, gb.y) <= 5.0) ? 1.1 / max(gb.x, gb.y) : 0.0);
+    acc += float3(0.80, 0.90, 1.00) * (sa * breathe) + float3(1.00, 0.90, 0.60) * (sb * breathe);
+
+    // The bridge, once every 90 seconds.
+    float ph = (float(ts % 90u) + fr) / 90.0;
+    float grow = smoothstep(0.15, 0.40, ph) * (1.0 - smoothstep(0.50, 0.60, ph));
+    if (grow > 0.0) {
+        float2 a0 = floor(A / U);
+        float2 ab = floor(B / U) - a0;
+        float t = dot(cell - a0, ab) / dot(ab, ab);
+        float i = floor(t * 24.0 + 0.5);
+        if (i > 0.0 && i < 24.0) {
+            float2 dot_cell = floor(a0 + ab * (i / 24.0) + 0.5);
+            float reach = smoothstep(0.15, 0.40, ph);
+            float2 dd = abs(cell - dot_cell);
+            if (dd.x + dd.y <= 1.0 && i / 24.0 <= reach) {
+                // Each dot is a small plus sign in gold, so it stands out from the stars.
+                float spark = 0.75 + 0.25 * sin(tw * 3.7 + i);
+                float arm = (dd.x + dd.y == 0.0) ? 1.3 : 0.6;
+                acc += float3(1.0, 0.85, 0.45) * (arm * spark * grow);
+            }
+        }
+    }
+    return acc * vis;
+}
+
+// A rabbit that sits on the moon, 16 columns by 14 rows.
+static const uint RABBIT[14] = {
+    0x0cc00000u, 0x0cc00000u, 0x0cc00000u, 0x0fc00000u, 0x1fe00000u, 0x1fe00000u, 0x0fc00000u,
+    0x0ff00000u, 0x1ff80000u, 0x3ffc0000u, 0x3ffe0000u, 0x3fff0000u, 0x1ffe0000u, 0x1bd80000u };
+
+// Tsukimi: a big, full harvest moon with the rabbit on it.
+float3
+harvest_moon(float2 p, float U, float W, float H, float vis) {
+    float R = 15.0;
+    float2 c = floor(float2(0.72 * W, 0.60 * H) / U);
+    float2 g = floor(p / U) - c;
+    float dist = length(g);
+    if (dist > R * 2.2) return float3(0.0);
+    float lit;
+    if (dist < R) {
+        lit = spr(RABBIT[clamp(7 - int(g.y), 0, 13)], int(g.x) + 8) && int(g.y) <= 7 && int(g.y) >= -6 ? 0.58 : 1.0;
+    } else {
+        lit = 0.14 * (1.0 - smoothstep(R, R * 2.2, dist));
+    }
+    return float3(1.0, 0.90, 0.62) * (lit * vis);
+}
+
+// Tsukimi: pampas grass swaying at both edges of the window, with feathery tops.
+float3
+susuki(float2 p, float U, float W, uint ts, float fr, float vis) {
+    float tw = float(ts % 10u) + fr;
+    float gx = floor(p.x / U);
+    float gy = floor(p.y / U);
+    float gW = floor(W / U);
+    float3 acc = float3(0.0);
+    for (int side = 0; side < 2; side++) {
+        float x = side == 0 ? gx : gW - 1.0 - gx;   // scene pixels from this edge
+        if (x > 52.0) continue;
+        for (int k = 0; k < 8; k++) {
+            uint h = hash2(uint(k), 900u + uint(side));
+            float base = float(k) * 6.0 + 2.0 + floor(3.0 * rnd(h, 0u));
+            float height = 22.0 + 14.0 * rnd(h, 1u);
+            if (gy > height) continue;
+            float f = gy / height;
+            float sway = sin(tw * 0.6283 + float(k) * 1.3 + float(side) * 2.0) * 2.5;
+            float sx = floor(base + f * 3.0 + f * f * sway);
+            if (x == sx) acc = max(acc, float3(0.75, 0.62, 0.30) * 0.55);
+            if (gy > height - 9.0 && abs(x - sx) <= 1.0) acc = max(acc, float3(0.95, 0.85, 0.55) * 0.8);
+        }
+    }
+    return acc * vis;
+}
+
+// Sakura: petals sway down from the top in thin columns, in front of everything.
+float3
+petals(float2 p, float U, float H, uint ts, float fr, float vis) {
+    float gx = floor(p.x / U);
+    float gy = floor(p.y / U);
+    float col = floor(gx / 8.0);
+    float tt = float(ts % 3600u) + fr;
+    float cyc = H / U + 8.0;
+    float3 acc = float3(0.0);
+    for (uint layer = 0u; layer < 3u; layer++) {
+        uint hc = hash3(uint(int(col)), layer, 8808u);
+        if (rnd(hc, 0u) > PETAL_DENSITY) continue;
+        // The fall takes a whole number of seconds that divides an hour, so the
+        // petals never jump when the clock wraps.
+        float T = 40.0 + 10.0 * floor(rnd(hc, 1u) * 5.0);   // 40, 50, 60, 70 or 80
+        T = (T == 70.0) ? 72.0 : ((T == 80.0) ? 75.0 : T);   // 72 and 75 divide 3600, 70 and 80 do not
+        float phase = frac(tt / T + rnd(hc, 3u));
+        float head = cyc * (1.0 - phase);
+        float sway = sin(phase * 6.2832 * (3.0 + floor(3.0 * rnd(hc, 5u))) + rnd(hc, 4u) * 6.2832);
+        float px = floor(col * 8.0 + 4.0 + 2.5 * sway);
+        float py = floor(head);
+        if (gy == py && gx == px) acc = float3(1.0, 0.62, 0.78) * 0.85;
+        if (gy == py && gx == px + 1.0) acc = max(acc, float3(1.0, 0.75, 0.85) * 0.5);
+    }
+    return acc * vis;
+}
+
+// Halloween sprites. 1 = purple cloak and hat, 2 = warm parts and broom.
+static const uint WITCH_P[11] = {
+    0x00010000u, 0x00030000u, 0x00070000u, 0x000f8000u, 0x003fe000u, 0x00000000u,
+    0x00048000u, 0x000fc000u, 0x000fc000u, 0x00000000u, 0x00000000u };
+static const uint WITCH_W[11] = {
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00070000u,
+    0x00030000u, 0x00000000u, 0x60000000u, 0xffffff00u, 0x60090000u };
+// A vampire with his cape spread: cape, face, eyes.
+static const uint VAMP_CAPE[11] = {
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x4c640000u,
+    0xefee0000u, 0xfffe0000u, 0xdff60000u, 0x8fe20000u, 0x0c600000u };
+static const uint VAMP_FACE[11] = {
+    0x07c00000u, 0x0fe00000u, 0x0ba00000u, 0x0fe00000u, 0x07c00000u, 0x03800000u,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u };
+static const uint VAMP_EYES[11] = {
+    0x00000000u, 0x00000000u, 0x04400000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u };
+// A bat with its wings up and down, 7 columns by 3 rows.
+static const uint BAT_UP[3] = { 0x82000000u, 0xd6000000u, 0x7c000000u };
+static const uint BAT_DOWN[3] = { 0x38000000u, 0xfe000000u, 0x82000000u };
+
+// Halloween: bats in a flock, now and then a witch on her broom and a vampire
+// drifting across the sky.
+float3
+halloween(float2 p, float U, float W, float H, uint ts, float fr) {
+    float3 acc = float3(0.0);
+    float2 cell = floor(p / U);
+
+    // The witch.
+    Event w = make_event(ts, fr, 120u, 0.6, 22.0, 8.0, 3101u);
+    if (w.active) {
+        float u = w.lt / w.dur;
+        bool left = rnd(w.h, 3u) < 0.5;
+        float x0 = lerp(-32.0 * U, W + 2.0 * U, left ? 1.0 - u : u);
+        float y0 = H * (0.50 + 0.32 * rnd(w.h, 4u)) + sin(w.lt * 1.9) * 2.0 * U;
+        float2 g = cell - floor(float2(x0, y0) / U);
+        int lx = int(left ? 23.0 - g.x : g.x);
+        int row = 10 - int(g.y);
+        if (row >= 0 && row < 11) {
+            if (spr(WITCH_P[row], lx)) acc = float3(0.70, 0.40, 1.00) * 0.9;
+            if (spr(WITCH_W[row], lx)) acc = float3(1.00, 0.62, 0.25) * 0.9;
+        }
+        // A few violet sparks fall from the broom.
+        if (lx < 0 && lx > -26 && g.y >= 0.0 && g.y <= 5.0) {
+            float fade = 1.0 + float(lx) / 26.0;
+            uint hs = hash3(uint(int(cell.x) + 4096), uint(int(cell.y) + 4096), uint(w.lt * 6.0) + 6100u);
+            if (rnd(hs, 0u) < 0.10 * fade) acc = lerp(float3(0.70, 0.40, 1.0), float3(1.0, 0.62, 0.25), rnd(hs, 1u)) * fade;
+        }
+        acc *= event_env(w, 1.0);
+    }
+
+    // The vampire, slower, with a gentle bob.
+    Event v = make_event(ts, fr, 180u, 0.5, 18.0, 6.0, 3202u);
+    if (v.active) {
+        float u = v.lt / v.dur;
+        bool left = rnd(v.h, 3u) < 0.5;
+        float x0 = lerp(-20.0 * U, W + 2.0 * U, left ? 1.0 - u : u);
+        float y0 = H * (0.50 + 0.32 * rnd(v.h, 4u)) + sin(v.lt * 1.3) * 3.0 * U;
+        float2 g = cell - floor(float2(x0, y0) / U);
+        int lx = int(g.x) + 7;   // symmetric, so there is no need to mirror
+        int row = 10 - int(g.y);
+        float3 c = float3(0.0);
+        if (row >= 0 && row < 11) {
+            if (spr(VAMP_CAPE[row], lx)) c = float3(0.85, 0.12, 0.20) * 0.9;
+            if (spr(VAMP_FACE[row], lx)) c = float3(0.90, 0.90, 0.80) * 0.9;
+            if (spr(VAMP_EYES[row], lx)) c = float3(1.0, 0.0, 0.0);
+        }
+        acc += c * event_env(v, 1.5);
+    }
+
+    // The bats: six of them, a little apart from each other.
+    Event b = make_event(ts, fr, 60u, 0.75, 15.0, 10.0, 3303u);
+    if (b.active) {
+        bool left = rnd(b.h, 3u) < 0.5;
+        for (uint i = 0u; i < 6u; i++) {
+            float lt = b.lt - 2.0 * rnd(b.h, 10u + i);
+            float u = lt / (b.dur - 2.0);
+            if (u < 0.0 || u > 1.0) continue;
+            float x = lerp(-8.0 * U, W + 8.0 * U, left ? 1.0 - u : u);
+            float y = H * (0.45 + 0.40 * rnd(b.h, 20u + i)) + sin(lt * 3.0 + float(i) * 2.0) * 4.0 * U;
+            float2 g = cell - floor(float2(x, y) / U);
+            int lx = int(g.x) + 3;
+            int row = 1 - int(g.y);
+            if (row < 0 || row > 2) continue;
+            bool up = ((int(lt * 6.0) + int(i)) & 1) == 0;
+            if (spr(up ? BAT_UP[row] : BAT_DOWN[row], lx)) acc = float3(0.65, 0.40, 0.95) * 0.85;
+        }
+    }
+    return acc;
+}
+
+// ---------------------------------------------------------------------------
+// The whole scene
+// ---------------------------------------------------------------------------
+
+// All the light this shader adds to the background at pixel p.
+float3
+scene(float2 p, float2 vp, uint ts, float fr,
+      float cmd_running, float cmd_age, float4 mouse_pos, float mouse_held, float t10) {
+    float U = PIXEL_SCALE > 0.0 ? PIXEL_SCALE : max(2.0, floor(vp.y / 400.0));
+    float tsec = float(ts) + fr;
+
+    // How far the build-up has got: 0 = empty, 1 = complete. Above 1 = steady.
+    float sgrowth = 2.0;
+    float bgrowth = 2.0;
+    float round_ph = 0.35;
+    uint round_n = ts / 1800u;
+    if (BUILDUP_PERIOD > 0u) {
+        float period = float(max(BUILDUP_PERIOD, 1u));
+        float ph = (float(ts % max(BUILDUP_PERIOD, 1u)) + fr) / period;
+        float fin = 1.0 - smoothstep(FADE_START, 1.0, ph);
+        sgrowth = smoothstep(0.0, STARS_DONE, ph) * fin;
+        bgrowth = smoothstep(WINDOWS_START, WINDOWS_DONE, ph) * fin;
+        round_ph = ph;
+        round_n = ts / max(BUILDUP_PERIOD, 1u);
+    }
+
+    float3 fx = float3(0.0);
+
+    // Rain falls in front of everything, the skyline included.
+    Event e_rain = make_event(ts, fr, RAIN_SLOT, RAIN_CHANCE, 90.0, 110.0, 5150u);
+    if (SHOW_RAIN && e_rain.active) fx += rain(p, U, vp.y, e_rain.lt, event_env(e_rain, 10.0));
+
+    bool covered = false;
+    for (int layer = LAYERS - 1; layer >= 0; layer--) {
+        LayerResult r = eval_layer(layer, p, U, vp.y, ts, fr, tsec, bgrowth);
+        fx += r.flash;
+        if (r.inside) {
+            fx += r.light;
+            covered = true;
+            break;
+        }
+    }
+
+    // The sky is only visible where no building is in front of it.
+    if (!covered) {
+        fx += star_at(p, U, vp.y, ts, fr, sgrowth);
+        if (SHOW_SHOOTING_STAR) fx += shooting_star(p, U, vp.x, vp.y, ts, fr);
+        fx += command_star(p, U, vp.x, vp.y, ts, fr, cmd_running, cmd_age);
+        if (SHOW_PLANE) fx += airplane(p, U, vp.x, vp.y, ts, fr);
+        fx += ufo(p, U, vp.x, vp.y, ts, fr);
+        Event e_aurora = make_event(ts, fr, AURORA_SLOT, AURORA_CHANCE, 120.0, 120.0, 9090u);
+        if (SHOW_AURORA && e_aurora.active) fx += aurora(p, vp.y, U, e_aurora.lt, event_env(e_aurora, 15.0), e_aurora.h);
+        Event e_fire = make_event(ts, fr, FIREWORKS_SLOT, FIREWORKS_CHANCE, 40.0, 0.0, 4545u);
+        if (SHOW_FIREWORKS && e_fire.active) fx += fireworks(p, U, vp.x, vp.y, e_fire.lt, e_fire.h);
+        if (SHOW_MOON && SEASON != 5) fx += moon(p, U, vp.x, vp.y, round_ph, round_n, min(sgrowth, 1.0));
+        if (SEASON == 1) fx += santa(p, U, vp.x, vp.y, ts, fr);
+        if (SEASON == 2) fx += new_year_fireworks(p, U, vp.x, vp.y, ts, fr);
+        if (SEASON == 3) fx += valentine(p, U, vp.x, vp.y, ts, fr);
+        if (SEASON == 4) fx += tanabata(p, U, vp.x, vp.y, ts, fr, min(sgrowth, 1.0));
+        if (SEASON == 5) fx += harvest_moon(p, U, vp.x, vp.y, min(sgrowth, 1.0));
+        if (SEASON == 7) fx += halloween(p, U, vp.x, vp.y, ts, fr);
+    }
+
+    // In front of everything, the skyline included.
+    if (SEASON == 5) fx += susuki(p, U, vp.x, ts, fr, min(sgrowth, 1.0));
+    if (SEASON == 6) fx += petals(p, U, vp.y, ts, fr, min(sgrowth, 1.0));
+
+    // The click star can sit anywhere, over the skyline too.
+    if (CLICK_STAR) fx += click_star(p, U, vp, mouse_pos, mouse_held, t10);
+    return fx;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+// START_FUNCTION_SIGNATURE
+public float4
+fragment_main(
+    // The color from the previous custom shader in this group or from the
+    // backbuffer if this is the first shader in the group
+    float4 color,
+
+    // See types.slang for details on the data in this structure
+    KittyTextures t,
+
+    // See types.slang for details on the data in this structure
+    KittyCustomShaderData d) {
+    // END_FUNCTION_SIGNATURE
+
+    // Draw only on pixels that still show the plain background, so that text
+    // (and its anti-aliased edges) is never touched.
+    float3 d1 = abs(color.rgb - d.background.rgb);
+    float3 d2 = abs(color.rgb - d.active_window_background.rgb);
+    float diff = min(max(d1.r, max(d1.g, d1.b)), max(d2.r, max(d2.g, d2.b)));
+    float mask = 1.0 - smoothstep(0.004, 0.03, diff);
+    if (mask <= 0.0) return color;
+
+    float2 vp = float2(d.viewport_size_pixels);
+    float2 p = t.pos * vp;   // pixels, origin at the bottom left
+    float3 fx = scene(p, vp, d.timestamp_seconds, d.timestamp_fraction,
+                      d.active_window_command_running, d.active_window_command_state_age,
+                      d.mouse_pos, d.mouse_button_pressed.x, d.wrapped_time(10u));
+
+    float dim = lerp(1.0, ALT_SCREEN_DIM, d.active_window_alternate_screen);
+    float3 add = fx * (BRIGHTNESS * mask * dim);
+    float3 rgb = color.rgb + add;
+    // With a translucent window the background pixels are see-through, which
+    // would make the dots see-through as well. Make lit pixels opaque.
+    float alpha = max(color.a, saturate(max(add.r, max(add.g, add.b)) * 3.0));
+    return float4(rgb, alpha);
+}
