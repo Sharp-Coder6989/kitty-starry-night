@@ -1,5 +1,9 @@
 # kitty-starry-night
 
+[English](README.md)
+
+![kitty-starry-night demo](assets/demo.gif)
+
 [kitty](https://sw.kovidgoyal.net/kitty/) ターミナルの、文字の後ろで動く夜空のスクリーンセーバーです。
 星がまたたき始め、ビルが窓ひとつずつ育ち、流れ星が横切り、しばらくするとすべて消えてまた最初から始まります。
 楽しませる以外に目的はありません。

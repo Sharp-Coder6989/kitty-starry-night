@@ -1,5 +1,9 @@
 # kitty-starry-night
 
+[日本語はこちら](README.ja.md)
+
+![kitty-starry-night demo](assets/demo.gif)
+
 A night-sky screensaver that lives *behind* your text in the [kitty](https://sw.kovidgoyal.net/kitty/) terminal.
 Stars twinkle on, a skyline grows window by window, a shooting star crosses the sky, and after a while
 everything fades out and starts over. Serves no purpose but to entertain.

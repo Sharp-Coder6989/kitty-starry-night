@@ -54,7 +54,7 @@ static const bool SHOW_PLANE = true;          // a distant aeroplane now and the
 static const bool SHOW_AURORA = true;         // rare, slow curtains of light
 static const bool SHOW_RAIN = true;           // rare, thin slanted streaks
 static const bool SHOW_FIREWORKS = true;      // rare, a small show far away
-static const bool SHOW_FLASHER = true;        // red light on top of the tall towers
+static const bool SHOW_FLASHER = true;        // one red light blinking on a rooftop
 
 // Reactions to what you do.
 static const bool COMMAND_STAR = true;  // a shooting star when a command finishes (needs shell integration)
@@ -83,6 +83,9 @@ static const float STAR_TWINKLE = 0.5;
 
 // Skyline: height of the tallest buildings as a fraction of the window height.
 static const float BUILDING_MAX = 0.30;
+// One of the tallest buildings in the back row carries a blinking red light.
+// It is every BEACON_EVERY-th building: smaller = more of them, larger = fewer.
+static const uint BEACON_EVERY = 12u;
 // How fast the skyline creeps left, in scene pixels per second.
 static const float PAN_SPEED = 0.2;
 // Chance that a window of a building can ever light up.
@@ -436,14 +439,15 @@ eval_layer(int layer, float2 p, float U, float H, uint ts, float fr, float tsec,
     uint bh = hash3(slot, uint(layer), 77u);
 
     // Some slots stay empty, which gives the skyline its gaps.
-    if (rnd(bh, 1u) < 0.12) return r;
+    bool beacon = (layer == 0) && (slot % max(BEACON_EVERY, 1u) == 0u);
+    if (!beacon && rnd(bh, 1u) < 0.12) return r;
 
     float w = floor(slot_w * (0.55 + 0.40 * rnd(bh, 2u)) / U) * U;
     float off = floor(rnd(bh, 3u) * (slot_w - w) / U) * U;
     float xl = x - slot_f * slot_w - off;   // x inside the building
 
     float rh = rnd(bh, 4u);
-    bool tower = rnd(bh, 5u) < 0.06;
+    bool tower = beacon || rnd(bh, 5u) < 0.06;
     float max_h = BUILDING_MAX * H * LAYER_HEIGHT[layer];
     float frac_h = tower ? (0.75 + 0.25 * rh) : (rh * rh * 0.8);
     float hgt = floor(max(8.0 * U, frac_h * max_h) / U) * U;
@@ -481,11 +485,13 @@ eval_layer(int layer, float2 p, float U, float H, uint ts, float fr, float tsec,
         }
     }
 
-    // Blinking light above the roof of the tall towers in the back layer.
-    if (SHOW_FLASHER && layer == 0 && tower) {
+    // The blinking red light above the roof of the beacon building.
+    if (SHOW_FLASHER && beacon) {
         float d = length(float2(xl - 0.5 * w, yl - hgt - 1.0 * U));
         float blink = step(0.5, frac((float(ts % 17u) + fr) / 1.7 + rnd(bh, 8u)));
-        r.flash = FLASHER_COLOR * (blink * (1.0 - smoothstep(1.2 * U, 2.2 * U, d)));
+        // It lights up once the windows are nearly all lit, and goes out as they fade.
+        float on = smoothstep(0.75, 1.0, growth);
+        r.flash = FLASHER_COLOR * (blink * on * (1.0 - smoothstep(1.4 * U, 2.8 * U, d)));
     }
 
     return r;
