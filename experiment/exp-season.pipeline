@@ -1,5 +1,0 @@
-# Experiment 2a: set SEASON by hand here. Change the number and reload kitty.
-var int SEASON = 4
-startgroup
-    shaders exp-season
-endgroup

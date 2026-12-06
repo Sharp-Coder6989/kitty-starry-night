@@ -89,6 +89,16 @@ static const float STAR_TWINKLE = 0.5;
 
 // Skyline: height of the tallest buildings as a fraction of the window height.
 static const float BUILDING_MAX = 0.30;
+// Flight heights, as fractions of the window height measured from the bottom
+// (the tallest building reaches BUILDING_MAX). Each flyer picks a height
+// between its MIN and MAX each time it appears. Other things that live at a
+// certain height (fireflies, etc.) should get their band here too.
+static const float SANTA_Y_MIN   = 0.34;
+static const float SANTA_Y_MAX   = 0.55;
+static const float WITCH_Y_MIN   = 0.36;
+static const float WITCH_Y_MAX   = 0.62;
+static const float VAMPIRE_Y_MIN = 0.38;
+static const float VAMPIRE_Y_MAX = 0.65;
 // One of the tallest buildings in the back row carries a blinking red light.
 // It is every BEACON_EVERY-th building: smaller = more of them, larger = fewer.
 static const uint BEACON_EVERY = 12u;
@@ -750,7 +760,7 @@ santa(float2 p, float U, float W, float H, uint ts, float fr) {
     float u = e.lt / e.dur;
     bool left = rnd(e.h, 3u) < 0.5;
     float x0 = lerp(-70.0 * U, W + 2.0 * U, left ? 1.0 - u : u);
-    float y0 = H * (0.52 + 0.30 * rnd(e.h, 4u)) + sin(e.lt * 2.2) * 2.0 * U;
+    float y0 = H * lerp(SANTA_Y_MIN, SANTA_Y_MAX, rnd(e.h, 4u)) + sin(e.lt * 2.2) * 2.0 * U;
     float2 g = floor(p / U) - floor(float2(x0, y0) / U);
 
     // Local column: 0 at the back of the sleigh, 31 at the nose of the front deer.
@@ -1096,7 +1106,7 @@ halloween(float2 p, float U, float W, float H, uint ts, float fr) {
         float u = w.lt / w.dur;
         bool left = rnd(w.h, 3u) < 0.5;
         float x0 = lerp(-32.0 * U, W + 2.0 * U, left ? 1.0 - u : u);
-        float y0 = H * (0.50 + 0.32 * rnd(w.h, 4u)) + sin(w.lt * 1.9) * 2.0 * U;
+        float y0 = H * lerp(WITCH_Y_MIN, WITCH_Y_MAX, rnd(w.h, 4u)) + sin(w.lt * 1.9) * 2.0 * U;
         float2 g = cell - floor(float2(x0, y0) / U);
         int lx = int(left ? 23.0 - g.x : g.x);
         int row = 10 - int(g.y);
@@ -1119,7 +1129,7 @@ halloween(float2 p, float U, float W, float H, uint ts, float fr) {
         float u = v.lt / v.dur;
         bool left = rnd(v.h, 3u) < 0.5;
         float x0 = lerp(-20.0 * U, W + 2.0 * U, left ? 1.0 - u : u);
-        float y0 = H * (0.50 + 0.32 * rnd(v.h, 4u)) + sin(v.lt * 1.3) * 3.0 * U;
+        float y0 = H * lerp(VAMPIRE_Y_MIN, VAMPIRE_Y_MAX, rnd(v.h, 4u)) + sin(v.lt * 1.3) * 3.0 * U;
         float2 g = cell - floor(float2(x0, y0) / U);
         int lx = int(g.x) + 7;   // symmetric, so there is no need to mirror
         int row = 10 - int(g.y);
