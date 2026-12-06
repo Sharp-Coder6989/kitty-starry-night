@@ -1,0 +1,8 @@
+# Experiment 1: the star only runs after a left click, for 2.5 seconds.
+startgroup
+    animation_start pointer-left-button-press
+    animation_stop 2500
+    animation_curve ease-out
+    animation_step 16
+    shaders exp-click
+endgroup

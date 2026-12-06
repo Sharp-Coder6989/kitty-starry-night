@@ -31,6 +31,16 @@ Your text is never touched: the shader only draws on pixels that still show the 
    ```
 3. Reload the config (`ctrl+shift+f5` by default) or restart kitty.
 
+That is all you need. Two more files are optional:
+
+- **A click star that flashes at the moment of the click.** Copy `click-star.slang` and
+  `starry-night.pipeline` to the same `shaders` folder and use
+  `custom_shaders starry-night.pipeline` instead. (With the plain shader the star flashes every
+  5 seconds, because a single shader cannot know when the click happened.)
+- **The season chosen by the date.** Copy `gen-season.py` next to `kitty.conf`, make it executable and
+  put `geninclude gen-season.py` in `kitty.conf` *instead of* a `custom_shaders` line. It uses the
+  click star above as well. The season is picked when kitty starts or the config is reloaded.
+
 A translucent window (`background_opacity` below 1) works, but dim dots are harder to see against a busy
 wallpaper. The shader makes lit pixels opaque to help.
 
@@ -47,7 +57,7 @@ Edit the numbers, save, and kitty picks the change up on reload.
 | `SEASON` | See below. |
 | `SHOW_MOON`, `SHOW_SHOOTING_STAR`, `SHOW_PLANE`, `SHOW_AURORA`, `SHOW_RAIN`, `SHOW_FIREWORKS`, `SHOW_FLASHER` | `true` / `false` for each thing in the sky |
 | `COMMAND_STAR` | A shooting star when a command finishes (needs shell integration; every command counts) |
-| `CLICK_STAR` | A star where you last clicked the left mouse button |
+| `CLICK_STAR` | A star where you last clicked the left mouse button. It goes out with the stars at the end of each round |
 | `MOON_PHASE` | `0` new moon, `1` full moon, `-1` a different phase every round |
 
 Timing, sizes and colors live in the "Tunables" section right below.
@@ -62,9 +72,9 @@ Timing, sizes and colors live in the "Tunables" section right below.
 | 1 | Christmas | A sleigh with two reindeer (the front one has a red nose) crosses the sky |
 | 2 | New Year | Fireworks go up all the time, a few at once |
 | 3 | Valentine | Something comes in from the sky and draws a glowing heart |
-| 4 | Tanabata | The Milky Way, two stars on either side, and now and then a bridge of light between them |
+| 4 | Tanabata | The Milky Way, shimmering and twinkling. Orihime (pink) and Hikoboshi (cyan) drift toward each other over a round, a bridge of light is laid between them, and just before the round ends they meet |
 | 5 | Tsukimi | A big harvest moon with a rabbit on it, and swaying pampas grass at the edges |
-| 6 | Sakura | Cherry petals drift down |
+| 6 | Sakura | Tiny pink flowers drift down, and blossoming branches reach into the top corners |
 | 7 | Halloween | Bats, a witch on her broom, and a vampire |
 
 The shader cannot see the date, so the season is chosen by hand.
@@ -76,12 +86,21 @@ every star, window and shooting star is derived from an integer hash of its cell
 currently in. That is why it can run forever without drifting, and why a round can fade out and restart
 cleanly.
 
-kitty does not tell a shader when a click happened, so the click star flashes every 5 seconds instead.
+kitty tells a shader where the last click was, but not when. So with the plain shader the click star flashes every 5 seconds instead, and if you do not click again it comes back with the next round. With `starry-night.pipeline`, kitty itself starts a short animation at each click, and the star flashes once and fades out.
 
 ## Contributing
 
 I am sharing this as it is. **Issues are not monitored and pull requests may go unanswered.**
 Please fork it and make it yours.
+
+## Thanks
+
+Thank you to **Kovid Goyal**, the author of kitty, for building such a wonderful terminal, and above all for
+adding custom shaders in 0.49. This whole project exists because of that feature. I had wanted to see this
+screensaver again for many years, and I never imagined it could live *inside* my terminal.
+
+The shader imports kitty's own `kitty_custom_shader_types` module, which is GPLv3. This project is released
+under the same license.
 
 ## See also
 

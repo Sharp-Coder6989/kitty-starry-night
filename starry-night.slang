@@ -63,6 +63,12 @@ static const bool CLICK_STAR = true;    // a star where you last clicked the lef
 // Moon phase: 0 = new moon, 1 = full moon, -1 = a different phase every round.
 static const float MOON_PHASE = -1.0;
 
+// For testing, to see things without waiting (see DEVELOPING.md). Leave them as they are for normal use.
+//   TEST_RATE   1 = normal. 20 = everything comes 20 times as often and a round is 20 times shorter.
+//   TEST_ALWAYS true = every visitor and event comes in every one of its time slots.
+static const float TEST_RATE = 1.0;
+static const bool TEST_ALWAYS = false;
+
 // ===========================================================================
 // Tunables
 // ===========================================================================
@@ -140,7 +146,7 @@ static const float VALENTINE_CHANCE = 1.0;  // chance per slot
 static const float HEART_SCALE = 1.3;       // size of the heart
 
 // Seasonal layers: how often they come, and a few sizes.
-static const float PETAL_DENSITY = 0.6;     // Sakura: how many columns have a petal (0 to 1)
+static const float PETAL_DENSITY = 0.35;     // Sakura: how many columns have a petal (0 to 1)
 
 static const float3 AURORA_LOW = float3(0.20, 1.00, 0.50);
 static const float3 AURORA_HIGH = float3(0.70, 0.30, 1.00);
@@ -170,6 +176,29 @@ static const float3 STAR_TINT = STAR_PALETTE[PALETTE];
 static const float3 WINDOW_COLOR = WINDOW_PALETTE[PALETTE];
 static const float3 FLASHER_COLOR = FLASHER_PALETTE[PALETTE];
 static const float3 SHOOTING_STAR_COLOR = SHOOTING_PALETTE[PALETTE];
+
+// Test speed-up (see TEST_RATE and TEST_ALWAYS above). With the normal settings
+// these functions return their input unchanged.
+// A time slot, made shorter by TEST_RATE but never shorter than the longest
+// thing that has to fit in it.
+uint
+fast_slot(uint s, float longest) {
+    float r = max(TEST_RATE, 1.0);
+    return max(uint(float(max(s, 1u)) / r), uint(longest) + 1u);
+}
+
+// The length of a round of the build-up.
+uint
+round_len() {
+    float r = max(TEST_RATE, 1.0);
+    return max(uint(float(max(BUILDUP_PERIOD, 1u)) / r), 10u);
+}
+
+// The chance of a visitor. 0 stays 0, so a switched-off visitor stays off.
+float
+fast_chance(float c) {
+    return (TEST_ALWAYS && c > 0.0) ? 1.0 : c;
+}
 
 // ---------------------------------------------------------------------------
 // Skyline layers, from the back (0) to the front (2)
@@ -316,7 +345,7 @@ shooting_star(float2 p, float U, float W, float H, uint ts, float fr) {
     // empty sky, OPENING_DELAY seconds after the round has begun. No other
     // shooting star shows up until the sky has started to fill.
     if (BUILDUP_PERIOD > 0u) {
-        uint rp = max(BUILDUP_PERIOD, 1u);
+        uint rp = round_len();
         float rt = float(ts % rp) + fr;
         if (rt < OPENING_DELAY + 5.0) {
             return streak(p, U, W, H, hash2(ts / rp, 4242u), rt - OPENING_DELAY);
@@ -324,7 +353,7 @@ shooting_star(float2 p, float U, float W, float H, uint ts, float fr) {
     }
 
     // Otherwise, now and then, at a random time within each period.
-    uint P = uint(SHOOTING_STAR_PERIOD);
+    uint P = fast_slot(uint(SHOOTING_STAR_PERIOD), 4.0);
     uint h = hash2(ts / P, 9001u);
     if (rnd(h, 0u) > 0.85) return float3(0.0);
     float t0 = rnd(h, 2u) * (float(P) - 3.0);      // start, seconds into this period
@@ -339,9 +368,9 @@ shooting_star(float2 p, float U, float W, float H, uint ts, float fr) {
 float3
 airplane(float2 p, float U, float W, float H, uint ts, float fr) {
     if (PLANE_CHANCE <= 0.0) return float3(0.0);
-    uint slot = max(PLANE_SLOT, 1u);
+    uint slot = fast_slot(PLANE_SLOT, 70.0);
     uint h = hash2(ts / slot, 31337u);
-    if (rnd(h, 0u) > PLANE_CHANCE) return float3(0.0);
+    if (rnd(h, 0u) > fast_chance(PLANE_CHANCE)) return float3(0.0);
 
     float dur = 40.0 + 30.0 * rnd(h, 1u);
     float t0 = rnd(h, 2u) * max(float(slot) - dur, 0.0);
@@ -393,9 +422,9 @@ saucer(float2 g, float lt) {
 float3
 ufo(float2 p, float U, float W, float H, uint ts, float fr) {
     if (UFO_CHANCE <= 0.0) return float3(0.0);
-    uint slot = max(UFO_SLOT, 1u);
+    uint slot = fast_slot(UFO_SLOT, 10.0);
     uint h = hash2(ts / slot, 777u);
-    if (rnd(h, 0u) > UFO_CHANCE) return float3(0.0);
+    if (rnd(h, 0u) > fast_chance(UFO_CHANCE)) return float3(0.0);
 
     float dur = 10.0;
     float t0 = rnd(h, 1u) * max(float(slot) - dur, 0.0);
@@ -426,7 +455,7 @@ struct LayerResult {
 };
 
 LayerResult
-eval_layer(int layer, float2 p, float U, float H, uint ts, float fr, float tsec, float growth) {
+eval_layer(int layer, float2 p, float U, float H, uint ts, float fr, float tsec, float growth, float beacon_on) {
     LayerResult r;
     r.inside = false;
     r.light = float3(0.0);
@@ -489,9 +518,9 @@ eval_layer(int layer, float2 p, float U, float H, uint ts, float fr, float tsec,
     if (SHOW_FLASHER && beacon) {
         float d = length(float2(xl - 0.5 * w, yl - hgt - 1.0 * U));
         float blink = step(0.5, frac((float(ts % 17u) + fr) / 1.7 + rnd(bh, 8u)));
-        // It lights up once the windows are nearly all lit, and goes out as they fade.
-        float on = smoothstep(0.75, 1.0, growth);
-        r.flash = FLASHER_COLOR * (blink * on * (1.0 - smoothstep(1.4 * U, 2.8 * U, d)));
+        // beacon_on is decided in scene(): it lights up once the windows are nearly
+        // all lit, and goes out after the windows, shortly before the stars.
+        r.flash = FLASHER_COLOR * (blink * beacon_on * (1.0 - smoothstep(1.4 * U, 2.8 * U, d)));
     }
 
     return r;
@@ -520,9 +549,9 @@ make_event(uint ts, float fr, uint slot_s, float chance, float dur_min, float du
     e.dur = 1.0;
     e.h = 0u;
     if (chance <= 0.0) return e;
-    uint slot = max(slot_s, 1u);
+    uint slot = fast_slot(slot_s, dur_min + dur_span);
     uint h = hash2(ts / slot, salt);
-    if (rnd(h, 0u) > chance) return e;
+    if (rnd(h, 0u) > fast_chance(chance)) return e;
     float dur = min(dur_min + dur_span * rnd(h, 1u), float(slot));
     float t0 = rnd(h, 2u) * max(float(slot) - dur, 0.0);
     float lt = float(ts % slot) + fr - t0;
@@ -819,52 +848,71 @@ spr(uint row, int lx) {
     return lx >= 0 && lx < 32 && ((row >> (31u - uint(lx))) & 1u) != 0u;
 }
 
-// Tanabata: the Milky Way runs diagonally across the sky, made of many faint
-// stars. Two bright stars sit on either side of it, and now and then a bridge
-// of light is laid from one to the other, dot by dot, before it fades again.
+// The middle line of the Milky Way at horizontal position u (0 to 1). t60 is a
+// slow breathing clock that makes the band sway a little.
+float
+band_centre(float u, float H, float t60) {
+    return H * (0.38 + 0.50 * u) + (vnoise(u * 3.0 + 0.5 * sin(t60), 71u) - 0.5) * 0.10 * H;
+}
+
+// A bright star: a point with a cross, g is the offset in scene pixels.
+float
+cross_star(float2 g) {
+    float2 a = abs(g);
+    float m = max(a.x, a.y);
+    if (m == 0.0) return 1.6;
+    if ((a.x == 0.0 || a.y == 0.0) && m <= 5.0) return 1.1 / m;
+    return 0.0;
+}
+
+// Tanabata: the Milky Way runs diagonally across the sky and shimmers, its stars
+// twinkling at their own pace. Orihime (pink) and Hikoboshi (cyan) sit on either
+// side of it. Over a round they drift toward each other, a bridge of light is
+// laid between them, and just before the round ends they meet.
+// rph is how far the round has got, 0 to 1.
 float3
-tanabata(float2 p, float U, float W, float H, uint ts, float fr, float vis) {
-    float tw = float(ts % 10u) + fr;   // repeats every 10 s, so the shimmer has no seam
+tanabata(float2 p, float U, float W, float H, uint ts, float fr, float rph, float vis) {
+    float tw = float(ts % 10u) + fr;               // repeats every 10 s
+    float t60 = (float(ts % 60u) + fr) * 0.10472;  // one full turn per 60 s
     float u = p.x / W;
-    float wob = (vnoise(u * 3.0, 71u) - 0.5) * 0.10 * H;
-    float centre = H * (0.38 + 0.50 * u) + wob;
-    float d = (p.y - centre) / U;                       // distance from the middle of the band, scene pixels
-    float width = 22.0 + 8.0 * vnoise(u * 5.0, 72u);
+    float centre = band_centre(u, H, t60);
+    float d = (p.y - centre) / U;                  // distance from the middle of the band, scene pixels
+    float width = 22.0 + 8.0 * vnoise(u * 5.0 + 0.5 * sin(t60 + 1.0), 72u);
     float dens = exp(-(d * d) / (2.0 * width * width));
-    float lane = 0.55 + 0.45 * vnoise(u * 14.0 + d * 0.02, 73u);   // dark lanes
-    float3 acc = float3(0.55, 0.60, 0.95) * (dens * lane * 0.10);
+    float lane = 0.55 + 0.45 * vnoise(u * 14.0 + d * 0.02 + 0.8 * sin(t60 + 2.0), 73u);   // dark lanes that drift
+    float flow = 0.80 + 0.20 * sin(t60 * 2.0 - u * 9.0);                                   // light that travels along the band
+    float3 acc = float3(0.55, 0.60, 0.95) * (dens * lane * flow * 0.10);
 
     float2 cell = floor(p / U);
     uint hs = hash2(uint(int(cell.x) + 8192), uint(int(cell.y) + 8192) + 777u);
     if (rnd(hs, 0u) < 0.30 * dens * lane) {
-        float tw1 = 0.7 + 0.3 * sin(tw * 1.2566 + rnd(hs, 2u) * 6.2832);
-        acc += float3(0.85, 0.90, 1.0) * ((0.3 + 0.7 * rnd(hs, 1u)) * tw1 * 0.9);
+        float k = 1.0 + floor(4.0 * rnd(hs, 3u));   // each star twinkles at its own speed
+        float tw1 = 0.2 + 0.4 * (1.0 + sin(tw * 0.62832 * k + rnd(hs, 2u) * 6.2832));
+        acc += float3(0.85, 0.90, 1.0) * ((0.3 + 0.7 * rnd(hs, 1u)) * tw1 * flow);
     }
 
-    // The two bright stars, one on each side of the band.
-    float ua = 0.30;
-    float ub = 0.68;
-    float2 A = float2(ua * W, H * (0.38 + 0.50 * ua) + (vnoise(ua * 3.0, 71u) - 0.5) * 0.10 * H + 38.0 * U);
-    float2 B = float2(ub * W, H * (0.38 + 0.50 * ub) + (vnoise(ub * 3.0, 71u) - 0.5) * 0.10 * H - 38.0 * U);
-    float2 ga = abs(cell - floor(A / U));
-    float2 gb = abs(cell - floor(B / U));
-    float breathe = 0.80 + 0.20 * sin(tw * 1.2566);
-    float sa = (ga.x == 0.0 && ga.y == 0.0) ? 1.6 : (((ga.x == 0.0 || ga.y == 0.0) && max(ga.x, ga.y) <= 5.0) ? 1.1 / max(ga.x, ga.y) : 0.0);
-    float sb = (gb.x == 0.0 && gb.y == 0.0) ? 1.6 : (((gb.x == 0.0 || gb.y == 0.0) && max(gb.x, gb.y) <= 5.0) ? 1.1 / max(gb.x, gb.y) : 0.0);
-    acc += float3(0.80, 0.90, 1.00) * (sa * breathe) + float3(1.00, 0.90, 0.60) * (sb * breathe);
+    // Orihime and Hikoboshi, drifting together over the round.
+    float m = smoothstep(0.10, 0.90, rph);
+    float2 meet = float2(0.5 * W, band_centre(0.5, H, t60));
+    float2 Ao = float2(0.22 * W, band_centre(0.22, H, t60) + 40.0 * U);
+    float2 Bo = float2(0.78 * W, band_centre(0.78, H, t60) - 40.0 * U);
+    float2 A = lerp(Ao, meet + float2(-2.0 * U, 3.0 * U), m);
+    float2 B = lerp(Bo, meet + float2(2.0 * U, -3.0 * U), m);
+    float breathe = 0.80 + 0.20 * sin(tw * 0.62832 * 2.0);
+    acc += float3(1.00, 0.45, 0.75) * (cross_star(cell - floor(A / U)) * breathe);
+    acc += float3(0.35, 0.95, 1.00) * (cross_star(cell - floor(B / U)) * breathe);
 
-    // The bridge, once every 90 seconds.
-    float ph = (float(ts % 90u) + fr) / 90.0;
-    float grow = smoothstep(0.15, 0.40, ph) * (1.0 - smoothstep(0.50, 0.60, ph));
+    // The bridge of light, laid dot by dot from one to the other.
+    float grow = smoothstep(0.55, 0.65, rph) * (1.0 - smoothstep(0.86, 0.90, rph));
     if (grow > 0.0) {
         float2 a0 = floor(A / U);
         float2 ab = floor(B / U) - a0;
-        float t = dot(cell - a0, ab) / dot(ab, ab);
+        float t = dot(cell - a0, ab) / max(dot(ab, ab), 1.0);
         float i = floor(t * 24.0 + 0.5);
         if (i > 0.0 && i < 24.0) {
             float2 dot_cell = floor(a0 + ab * (i / 24.0) + 0.5);
-            float reach = smoothstep(0.15, 0.40, ph);
             float2 dd = abs(cell - dot_cell);
+            float reach = smoothstep(0.55, 0.80, rph);
             if (dd.x + dd.y <= 1.0 && i / 24.0 <= reach) {
                 // Each dot is a small plus sign in gold, so it stands out from the stars.
                 float spark = 0.75 + 0.25 * sin(tw * 3.7 + i);
@@ -872,6 +920,16 @@ tanabata(float2 p, float U, float W, float H, uint ts, float fr, float vis) {
                 acc += float3(1.0, 0.85, 0.45) * (arm * spark * grow);
             }
         }
+    }
+
+    // When they meet, a soft golden glow with a few rays.
+    float joy = smoothstep(0.88, 0.91, rph);
+    if (joy > 0.0) {
+        float2 g = cell - floor(meet / U);
+        float r2 = dot(g, g);
+        float pulse = 0.75 + 0.25 * sin(tw * 0.62832 * 4.0);
+        float rays = (abs(g.x) < 0.5 || abs(g.y) < 0.5 || abs(abs(g.x) - abs(g.y)) < 0.5) ? 0.35 * exp(-r2 / 400.0) : 0.0;
+        acc += float3(1.0, 0.85, 0.55) * ((0.55 * exp(-r2 / 60.0) + rays) * pulse * joy);
     }
     return acc * vis;
 }
@@ -881,17 +939,21 @@ static const uint RABBIT[14] = {
     0x0cc00000u, 0x0cc00000u, 0x0cc00000u, 0x0fc00000u, 0x1fe00000u, 0x1fe00000u, 0x0fc00000u,
     0x0ff00000u, 0x1ff80000u, 0x3ffc0000u, 0x3ffe0000u, 0x3fff0000u, 0x1ffe0000u, 0x1bd80000u };
 
-// Tsukimi: a big, full harvest moon with the rabbit on it.
+// Tsukimi: a big, full harvest moon with the rabbit on it. The rabbit is drawn
+// twice as large as it is stored, so each of its pixels is 2x2 scene pixels.
 float3
 harvest_moon(float2 p, float U, float W, float H, float vis) {
-    float R = 15.0;
+    float R = 22.0;
     float2 c = floor(float2(0.72 * W, 0.60 * H) / U);
     float2 g = floor(p / U) - c;
     float dist = length(g);
     if (dist > R * 2.2) return float3(0.0);
     float lit;
     if (dist < R) {
-        lit = spr(RABBIT[clamp(7 - int(g.y), 0, 13)], int(g.x) + 8) && int(g.y) <= 7 && int(g.y) >= -6 ? 0.58 : 1.0;
+        int lx = int(floor(g.x / 2.0)) + 8;
+        int ly = int(floor(g.y / 2.0));
+        bool rabbit = ly >= -7 && ly <= 6 && spr(RABBIT[clamp(6 - ly, 0, 13)], lx);
+        lit = rabbit ? 0.58 : 1.0;
     } else {
         lit = 0.14 * (1.0 - smoothstep(R, R * 2.2, dist));
     }
@@ -924,7 +986,9 @@ susuki(float2 p, float U, float W, uint ts, float fr, float vis) {
     return acc * vis;
 }
 
-// Sakura: petals sway down from the top in thin columns, in front of everything.
+// Sakura: tiny five-pixel flowers sway down from the top in thin columns, in
+// front of everything. They turn between a plus and an X as they fall, and are
+// clearly pink, so they cannot be mistaken for stars.
 float3
 petals(float2 p, float U, float H, uint ts, float fr, float vis) {
     float gx = floor(p.x / U);
@@ -945,8 +1009,55 @@ petals(float2 p, float U, float H, uint ts, float fr, float vis) {
         float sway = sin(phase * 6.2832 * (3.0 + floor(3.0 * rnd(hc, 5u))) + rnd(hc, 4u) * 6.2832);
         float px = floor(col * 8.0 + 4.0 + 2.5 * sway);
         float py = floor(head);
-        if (gy == py && gx == px) acc = float3(1.0, 0.62, 0.78) * 0.85;
-        if (gy == py && gx == px + 1.0) acc = max(acc, float3(1.0, 0.75, 0.85) * 0.5);
+        float2 o = float2(gx - px, gy - py);
+        float2 a = abs(o);
+        bool turn = ((int(tt * 1.5 + rnd(hc, 6u) * 8.0)) & 1) == 0;
+        if (a.x == 0.0 && a.y == 0.0) {
+            acc = float3(1.0, 0.80, 0.88) * 0.95;                           // the heart of the flower
+        } else if (turn ? (a.x + a.y == 1.0) : (a.x == 1.0 && a.y == 1.0)) {
+            acc = max(acc, float3(1.0, 0.42, 0.62) * 0.85);                 // the five petals
+        }
+    }
+    return acc * vis;
+}
+
+// Sakura: a blossoming branch reaches into both top corners.
+float3
+sakura_branches(float2 p, float U, float W, float H, uint ts, float fr, float vis) {
+    float tw = float(ts % 10u) + fr;
+    float2 cell = floor(p / U);
+    float gW = floor(W / U);
+    float gH = floor(H / U);
+    float3 acc = float3(0.0);
+    for (int side = 0; side < 2; side++) {
+        float x = side == 0 ? cell.x : gW - 1.0 - cell.x;   // scene pixels from this side
+        float y = gH - 1.0 - cell.y;                         // scene pixels from the top
+        if (x > 125.0 || y > 95.0) continue;
+        float yb = floor(2.0 + 0.45 * x + 2.0 * sin(x * 0.22 + float(side) * 2.0));   // the branch
+        float dy = y - yb;
+        if (dy == 0.0) acc = max(acc, float3(0.50, 0.30, 0.18) * 0.7);
+        // three twigs hanging from it
+        for (int k = 0; k < 3; k++) {
+            float tx = 30.0 + 30.0 * float(k);
+            float ty = floor(2.0 + 0.45 * tx + 2.0 * sin(tx * 0.22 + float(side) * 2.0));
+            if (abs(x - tx - 0.5 * (y - ty)) < 0.5 && y > ty && y < ty + 14.0) acc = max(acc, float3(0.50, 0.30, 0.18) * 0.7);
+        }
+        // blossoms gather around the branch and the twigs
+        float near = min(abs(dy), 99.0);
+        for (int k = 0; k < 3; k++) {
+            float tx = 30.0 + 30.0 * float(k);
+            float ty = floor(2.0 + 0.45 * tx + 2.0 * sin(tx * 0.22 + float(side) * 2.0));
+            float2 q = float2(x - tx - 7.0, y - ty - 13.0);   // near the tip of the twig
+            near = min(near, max(length(q) - 4.5, 0.0));
+        }
+        if (near < 6.0) {
+            uint hb = hash3(uint(int(cell.x) + 4096), uint(int(cell.y) + 4096), 9100u + uint(side));
+            if (rnd(hb, 0u) < 0.70 * (1.0 - near / 6.0)) {
+                float sh = 0.80 + 0.20 * sin(tw * 0.62832 + rnd(hb, 1u) * 6.2832);
+                float3 c = (rnd(hb, 2u) < 0.25) ? float3(1.0, 0.80, 0.88) : float3(1.0, 0.45, 0.65);
+                acc = max(acc, c * (0.80 * sh));
+            }
+        }
     }
     return acc * vis;
 }
@@ -1056,17 +1167,28 @@ scene(float2 p, float2 vp, uint ts, float fr,
     // How far the build-up has got: 0 = empty, 1 = complete. Above 1 = steady.
     float sgrowth = 2.0;
     float bgrowth = 2.0;
+    float beacon_on = 1.0;
+    float click_vis = 1.0;   // how visible the click star is: it goes with the round
     float round_ph = 0.35;
     uint round_n = ts / 1800u;
     if (BUILDUP_PERIOD > 0u) {
-        float period = float(max(BUILDUP_PERIOD, 1u));
-        float ph = (float(ts % max(BUILDUP_PERIOD, 1u)) + fr) / period;
-        float fin = 1.0 - smoothstep(FADE_START, 1.0, ph);
-        sgrowth = smoothstep(0.0, STARS_DONE, ph) * fin;
-        bgrowth = smoothstep(WINDOWS_START, WINDOWS_DONE, ph) * fin;
+        float period = float(round_len());
+        float ph = (float(ts % round_len()) + fr) / period;
+        float rise_s = smoothstep(0.0, STARS_DONE, ph);
+        float rise_b = smoothstep(WINDOWS_START, WINDOWS_DONE, ph);
+        // Good night: at the end of a round the windows go out one by one, each at
+        // its own moment, then the red light, and the stars stay the longest.
+        float f = saturate((ph - FADE_START) / max(1.0 - FADE_START, 0.0001));
+        sgrowth = rise_s * (1.0 - smoothstep(0.30, 1.0, f));
+        bgrowth = rise_b * (1.0 - smoothstep(0.0, 0.65, f));
+        beacon_on = smoothstep(0.75, 1.0, rise_b) * (1.0 - smoothstep(0.55, 0.80, f));
+        // The click star is gone while the sky is dark between rounds, and goes out with the stars.
+        click_vis = (1.0 - smoothstep(0.30, 1.0, f)) * smoothstep(OPENING_DELAY, OPENING_DELAY + 2.0, ph * period);
         round_ph = ph;
-        round_n = ts / max(BUILDUP_PERIOD, 1u);
+        round_n = ts / round_len();
     }
+
+    float cyc_ph = (BUILDUP_PERIOD > 0u) ? round_ph : (float(ts % 300u) + fr) / 300.0;
 
     float3 fx = float3(0.0);
 
@@ -1076,7 +1198,7 @@ scene(float2 p, float2 vp, uint ts, float fr,
 
     bool covered = false;
     for (int layer = LAYERS - 1; layer >= 0; layer--) {
-        LayerResult r = eval_layer(layer, p, U, vp.y, ts, fr, tsec, bgrowth);
+        LayerResult r = eval_layer(layer, p, U, vp.y, ts, fr, tsec, bgrowth, beacon_on);
         fx += r.flash;
         if (r.inside) {
             fx += r.light;
@@ -1100,17 +1222,17 @@ scene(float2 p, float2 vp, uint ts, float fr,
         if (SEASON == 1) fx += santa(p, U, vp.x, vp.y, ts, fr);
         if (SEASON == 2) fx += new_year_fireworks(p, U, vp.x, vp.y, ts, fr);
         if (SEASON == 3) fx += valentine(p, U, vp.x, vp.y, ts, fr);
-        if (SEASON == 4) fx += tanabata(p, U, vp.x, vp.y, ts, fr, min(sgrowth, 1.0));
+        if (SEASON == 4) fx += tanabata(p, U, vp.x, vp.y, ts, fr, cyc_ph, min(sgrowth, 1.0));
         if (SEASON == 5) fx += harvest_moon(p, U, vp.x, vp.y, min(sgrowth, 1.0));
         if (SEASON == 7) fx += halloween(p, U, vp.x, vp.y, ts, fr);
     }
 
     // In front of everything, the skyline included.
     if (SEASON == 5) fx += susuki(p, U, vp.x, ts, fr, min(sgrowth, 1.0));
-    if (SEASON == 6) fx += petals(p, U, vp.y, ts, fr, min(sgrowth, 1.0));
+    if (SEASON == 6) fx += petals(p, U, vp.y, ts, fr, min(sgrowth, 1.0)) + sakura_branches(p, U, vp.x, vp.y, ts, fr, min(sgrowth, 1.0));
 
     // The click star can sit anywhere, over the skyline too.
-    if (CLICK_STAR) fx += click_star(p, U, vp, mouse_pos, mouse_held, t10);
+    if (CLICK_STAR) fx += click_star(p, U, vp, mouse_pos, mouse_held, t10) * click_vis;
     return fx;
 }
 
