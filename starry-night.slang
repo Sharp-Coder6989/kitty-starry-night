@@ -426,7 +426,7 @@ struct LayerResult {
 };
 
 LayerResult
-eval_layer(int layer, float2 p, float U, float H, uint ts, float fr, float tsec, float growth, float beacon_on) {
+eval_layer(int layer, float2 p, float U, float H, uint ts, float fr, float tsec, float growth) {
     LayerResult r;
     r.inside = false;
     r.light = float3(0.0);
@@ -489,9 +489,9 @@ eval_layer(int layer, float2 p, float U, float H, uint ts, float fr, float tsec,
     if (SHOW_FLASHER && beacon) {
         float d = length(float2(xl - 0.5 * w, yl - hgt - 1.0 * U));
         float blink = step(0.5, frac((float(ts % 17u) + fr) / 1.7 + rnd(bh, 8u)));
-        // beacon_on is decided in scene(): it lights up once the windows are nearly
-        // all lit, and goes out after the windows, shortly before the stars.
-        r.flash = FLASHER_COLOR * (blink * beacon_on * (1.0 - smoothstep(1.4 * U, 2.8 * U, d)));
+        // It lights up once the windows are nearly all lit, and goes out as they fade.
+        float on = smoothstep(0.75, 1.0, growth);
+        r.flash = FLASHER_COLOR * (blink * on * (1.0 - smoothstep(1.4 * U, 2.8 * U, d)));
     }
 
     return r;
@@ -1056,20 +1056,14 @@ scene(float2 p, float2 vp, uint ts, float fr,
     // How far the build-up has got: 0 = empty, 1 = complete. Above 1 = steady.
     float sgrowth = 2.0;
     float bgrowth = 2.0;
-    float beacon_on = 1.0;
     float round_ph = 0.35;
     uint round_n = ts / 1800u;
     if (BUILDUP_PERIOD > 0u) {
         float period = float(max(BUILDUP_PERIOD, 1u));
         float ph = (float(ts % max(BUILDUP_PERIOD, 1u)) + fr) / period;
-        float rise_s = smoothstep(0.0, STARS_DONE, ph);
-        float rise_b = smoothstep(WINDOWS_START, WINDOWS_DONE, ph);
-        // Good night: at the end of a round the windows go out one by one, each at
-        // its own moment, then the red light, and the stars stay the longest.
-        float f = saturate((ph - FADE_START) / max(1.0 - FADE_START, 0.0001));
-        sgrowth = rise_s * (1.0 - smoothstep(0.30, 1.0, f));
-        bgrowth = rise_b * (1.0 - smoothstep(0.0, 0.65, f));
-        beacon_on = smoothstep(0.75, 1.0, rise_b) * (1.0 - smoothstep(0.55, 0.80, f));
+        float fin = 1.0 - smoothstep(FADE_START, 1.0, ph);
+        sgrowth = smoothstep(0.0, STARS_DONE, ph) * fin;
+        bgrowth = smoothstep(WINDOWS_START, WINDOWS_DONE, ph) * fin;
         round_ph = ph;
         round_n = ts / max(BUILDUP_PERIOD, 1u);
     }
@@ -1082,7 +1076,7 @@ scene(float2 p, float2 vp, uint ts, float fr,
 
     bool covered = false;
     for (int layer = LAYERS - 1; layer >= 0; layer--) {
-        LayerResult r = eval_layer(layer, p, U, vp.y, ts, fr, tsec, bgrowth, beacon_on);
+        LayerResult r = eval_layer(layer, p, U, vp.y, ts, fr, tsec, bgrowth);
         fx += r.flash;
         if (r.inside) {
             fx += r.light;
