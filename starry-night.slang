@@ -149,6 +149,17 @@ static const uint FIREWORKS_SLOT = 900u;
 static const float FIREWORKS_CHANCE = 0.15; // about once every 100 minutes
 
 static const float MOON_RADIUS = 8.0;       // in scene pixels
+static const float MOON_RADIUS_HALLOWEEN = 11.0;
+// The moon climbs from MOON_Y_LOW (behind the buildings) to MOON_Y_HIGH, as a
+// fraction of the window height, between these two points of the round (0 to 1).
+static const float MOON_Y_LOW = 0.04;
+static const float MOON_Y_HIGH = 0.68;
+static const float MOON_RISE_START = 0.02;
+static const float MOON_RISE_END = 0.40;
+// How much the stars near the moon are washed out at full moon (0 to 1), and
+// how much rain dims the moon (0 to 1).
+static const float MOON_WASH = 0.85;
+static const float RAIN_MOON_DIM = 0.65;
 static const uint SANTA_SLOT = 120u;        // Christmas: how often the sleigh may come (seconds)
 static const float SANTA_CHANCE = 0.7;      // chance per slot
 static const uint VALENTINE_SLOT = 180u;    // Valentine: how often a heart may be drawn
@@ -689,14 +700,50 @@ new_year_fireworks(float2 p, float U, float W, float H, uint ts, float fr) {
 
 // The moon. ph is how far the round has got (0 to 1), the moon drifts across
 // the sky as it grows. vis fades it in and out together with the stars.
+float
+moon_phase(uint round_n) {
+    return MOON_PHASE >= 0.0 ? MOON_PHASE : 0.15 + 0.85 * rnd(hash2(round_n, 2024u));
+}
+
+// Where the moon is, in pixels. It climbs out from behind the skyline during the
+// first part of every round, from the left or the right edge (chosen per round).
+// A scene can later pass its own horizon height instead of the skyline.
+float2
+moon_centre(float W, float H, float ph, uint round_n) {
+    float rise = smoothstep(MOON_RISE_START, MOON_RISE_END, ph);
+    float side = rnd(hash2(round_n, 77u), 0u) < 0.5 ? -1.0 : 1.0;
+    float x0 = side > 0.0 ? 0.86 : 0.14;
+    float x1 = side > 0.0 ? 0.64 : 0.36;
+    float y = lerp(MOON_Y_LOW, MOON_Y_HIGH, rise) + 0.06 * sin(3.14159265 * ph) * rise;
+    return float2(lerp(x0, x1, ph) * W, y * H);
+}
+
+float
+moon_radius() {
+    return SEASON == 7 ? MOON_RADIUS_HALLOWEEN : MOON_RADIUS;
+}
+
 float3
-moon(float2 p, float U, float W, float H, float ph, uint round_n, float vis) {
-    float R = MOON_RADIUS;
-    float2 c = float2(lerp(0.88, 0.62, ph) * W, H * (0.60 + 0.22 * sin(3.14159265 * ph)));
+moon_colour() {
+    if (SEASON == 7) return float3(1.00, 0.62, 0.30);   // an orange Halloween moon
+    if (SEASON == 1) return float3(0.85, 0.93, 1.00);   // a cold white Christmas moon
+    return MOON_COLOR;
+}
+
+// How much the stars around the moon are washed out: 0 = untouched, 1 = gone.
+float
+moon_wash(float2 p, float U, float2 c, float R, float strength) {
+    float dist = length(floor(p / U) - floor(c / U));
+    return strength * (1.0 - smoothstep(R * 1.2, R * 7.0, dist));
+}
+
+float3
+moon(float2 p, float U, float2 c, float round_n_phase, float vis) {
+    float R = moon_radius();
     float2 g = floor(p / U) - floor(c / U);   // scene pixels from the centre
     float dist = length(g);
     if (dist > R * 2.4) return float3(0.0);
-    float phase = MOON_PHASE >= 0.0 ? MOON_PHASE : 0.15 + 0.85 * rnd(hash2(round_n, 2024u));
+    float phase = round_n_phase;
     float lit = 0.0;
     if (dist < R) {
         // The dark part is a second disk of the same size, slid to the right.
@@ -705,7 +752,7 @@ moon(float2 p, float U, float W, float H, float ph, uint round_n, float vis) {
     } else {
         lit = 0.10 * (1.0 - smoothstep(R, R * 2.4, dist));      // a soft glow around it
     }
-    return MOON_COLOR * (lit * vis);
+    return moon_colour() * (lit * vis);
 }
 
 // A shooting star for a command that has just finished.
@@ -952,9 +999,9 @@ static const uint RABBIT[14] = {
 // Tsukimi: a big, full harvest moon with the rabbit on it. The rabbit is drawn
 // twice as large as it is stored, so each of its pixels is 2x2 scene pixels.
 float3
-harvest_moon(float2 p, float U, float W, float H, float vis) {
+harvest_moon(float2 p, float U, float2 cpx, float vis) {
     float R = 22.0;
-    float2 c = floor(float2(0.72 * W, 0.60 * H) / U);
+    float2 c = floor(cpx / U);
     float2 g = floor(p / U) - c;
     float dist = length(g);
     if (dist > R * 2.2) return float3(0.0);
@@ -1204,7 +1251,18 @@ scene(float2 p, float2 vp, uint ts, float fr,
 
     // Rain falls in front of everything, the skyline included.
     Event e_rain = make_event(ts, fr, RAIN_SLOT, RAIN_CHANCE, 90.0, 110.0, 5150u);
-    if (SHOW_RAIN && e_rain.active) fx += rain(p, U, vp.y, e_rain.lt, event_env(e_rain, 10.0));
+    float rain_env = (SHOW_RAIN && e_rain.active) ? event_env(e_rain, 10.0) : 0.0;
+    if (rain_env > 0.0) fx += rain(p, U, vp.y, e_rain.lt, rain_env);
+
+    // The moon: where it is, how much it washes out the stars near it, and how
+    // much the rain dims it.
+    float2 moon_c = moon_centre(vp.x, vp.y, round_ph, round_n);
+    if (SEASON == 5) moon_c.y *= 0.88;
+    float moon_ph = SEASON == 5 ? 1.0 : moon_phase(round_n);
+    float moon_R = SEASON == 5 ? 22.0 : moon_radius();
+    float moon_vis = min(sgrowth, 1.0) * (1.0 - RAIN_MOON_DIM * saturate(rain_env));
+    float star_dim = (SHOW_MOON || SEASON == 5)
+        ? 1.0 - moon_wash(p, U, moon_c, moon_R, MOON_WASH * moon_ph * moon_vis) : 1.0;
 
     bool covered = false;
     for (int layer = LAYERS - 1; layer >= 0; layer--) {
@@ -1219,7 +1277,7 @@ scene(float2 p, float2 vp, uint ts, float fr,
 
     // The sky is only visible where no building is in front of it.
     if (!covered) {
-        fx += star_at(p, U, vp.y, ts, fr, sgrowth);
+        fx += star_at(p, U, vp.y, ts, fr, sgrowth) * star_dim;
         if (SHOW_SHOOTING_STAR) fx += shooting_star(p, U, vp.x, vp.y, ts, fr);
         fx += command_star(p, U, vp.x, vp.y, ts, fr, cmd_running, cmd_age);
         if (SHOW_PLANE) fx += airplane(p, U, vp.x, vp.y, ts, fr);
@@ -1228,12 +1286,12 @@ scene(float2 p, float2 vp, uint ts, float fr,
         if (SHOW_AURORA && e_aurora.active) fx += aurora(p, vp.y, U, e_aurora.lt, event_env(e_aurora, 15.0), e_aurora.h);
         Event e_fire = make_event(ts, fr, FIREWORKS_SLOT, FIREWORKS_CHANCE, 40.0, 0.0, 4545u);
         if (SHOW_FIREWORKS && e_fire.active) fx += fireworks(p, U, vp.x, vp.y, e_fire.lt, e_fire.h);
-        if (SHOW_MOON && SEASON != 5) fx += moon(p, U, vp.x, vp.y, round_ph, round_n, min(sgrowth, 1.0));
+        if (SHOW_MOON && SEASON != 5) fx += moon(p, U, moon_c, moon_ph, moon_vis);
         if (SEASON == 1) fx += santa(p, U, vp.x, vp.y, ts, fr);
         if (SEASON == 2) fx += new_year_fireworks(p, U, vp.x, vp.y, ts, fr);
         if (SEASON == 3) fx += valentine(p, U, vp.x, vp.y, ts, fr);
         if (SEASON == 4) fx += tanabata(p, U, vp.x, vp.y, ts, fr, cyc_ph, min(sgrowth, 1.0));
-        if (SEASON == 5) fx += harvest_moon(p, U, vp.x, vp.y, min(sgrowth, 1.0));
+        if (SEASON == 5) fx += harvest_moon(p, U, moon_c, moon_vis);
         if (SEASON == 7) fx += halloween(p, U, vp.x, vp.y, ts, fr);
     }
 
