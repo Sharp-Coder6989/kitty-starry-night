@@ -93,8 +93,8 @@ static const float BUILDING_MAX = 0.30;
 // (the tallest building reaches BUILDING_MAX). Each flyer picks a height
 // between its MIN and MAX each time it appears. Other things that live at a
 // certain height (fireflies, etc.) should get their band here too.
-static const float SANTA_Y_MIN   = 0.34;
-static const float SANTA_Y_MAX   = 0.55;
+static const float SANTA_Y_MIN   = 0.33;
+static const float SANTA_Y_MAX   = 0.45;
 static const float WITCH_Y_MIN   = 0.36;
 static const float WITCH_Y_MAX   = 0.62;
 static const float VAMPIRE_Y_MIN = 0.38;
