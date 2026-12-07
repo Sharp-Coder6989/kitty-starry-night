@@ -95,12 +95,16 @@ static const float BUILDING_MAX = 0.30;
 // (the tallest building reaches BUILDING_MAX). Each flyer picks a height
 // between its MIN and MAX each time it appears. Other things that live at a
 // certain height (fireflies, etc.) should get their band here too.
-static const float SANTA_Y_MIN   = 0.33;
-static const float SANTA_Y_MAX   = 0.45;
-static const float WITCH_Y_MIN   = 0.36;
-static const float WITCH_Y_MAX   = 0.62;
-static const float VAMPIRE_Y_MIN = 0.38;
-static const float VAMPIRE_Y_MAX = 0.65;
+// The sleigh is drawn in front of the skyline, so it may skim the roofs or cross
+// right over the buildings. The others fly just above the roofs.
+static const float SANTA_Y_MIN   = 0.22;
+static const float SANTA_Y_MAX   = 0.40;
+static const float WITCH_Y_MIN   = 0.33;
+static const float WITCH_Y_MAX   = 0.50;
+static const float VAMPIRE_Y_MIN = 0.34;
+static const float VAMPIRE_Y_MAX = 0.52;
+static const float BAT_Y_MIN     = 0.34;
+static const float BAT_Y_MAX     = 0.70;
 // One of the tallest buildings in the back row carries a blinking red light.
 // It is every BEACON_EVERY-th building: smaller = more of them, larger = fewer.
 static const uint BEACON_EVERY = 12u;
@@ -125,7 +129,8 @@ static const float WINDOWS_DONE = 0.15;
 static const float FADE_START = 0.93;
 // Seconds of empty dark sky at the start of a round, before its opening
 // shooting star. Only used when BUILDUP_PERIOD is not 0.
-static const float OPENING_DELAY = 3.0;
+static const float OPENING_DELAY = 2.0;        // seconds of pure darkness at the start of every round
+static const float OPENING_METEOR_DUR = 1.7;   // seconds the big opening meteor takes to cross; the stars begin when it is over
 
 // Rare visitors in the sky. Time is cut into slots, and every slot has a
 // chance that a visitor shows up somewhere inside it.
@@ -251,6 +256,13 @@ uint
 round_len() {
     float r = max(TEST_RATE, 1.0);
     return max(uint(float(max(BUILDUP_PERIOD, 1u)) / r), 10u);
+}
+
+// The opening (darkness, then the big meteor) is meant to last about 4 s. In a
+// test with a very short round it is squeezed so that it still fits.
+float
+opening_scale(float period) {
+    return min(1.0, 0.2 * period / (OPENING_DELAY + OPENING_METEOR_DUR + 1.7));
 }
 
 // The chance of a visitor. 0 stays 0, so a switched-off visitor stays off.
@@ -398,25 +410,52 @@ streak(float2 p, float U, float W, float H, uint h, float lt, float fixed_sgn, f
     return SHOOTING_STAR_COLOR * (line * fade);
 }
 
+// The opening meteor: big, bright and slow, with a long tail and a glow. It
+// crosses the black sky at the start of every round. lt is in seconds since it
+// came into view.
 float3
-shooting_star(float2 p, float U, float W, float H, uint ts, float fr) {
-    // Every round of the build-up opens with one shooting star across the
-    // empty sky, OPENING_DELAY seconds after the round has begun. No other
-    // shooting star shows up until the sky has started to fill.
+opening_meteor(float2 p, float U, float W, float H, uint h, float lt) {
+    float dur = OPENING_METEOR_DUR;
+    if (lt < 0.0 || lt > dur + 1.2) return float3(0.0);
+    float sgn = rnd(h, 6u) < 0.5 ? -1.0 : 1.0;
+    float ang = 0.12 + 0.12 * rnd(h, 5u);
+    float2 dir = float2(sgn * cos(ang), -sin(ang));
+    float2 start = float2(sgn > 0.0 ? -0.04 * W : 1.04 * W, H * (0.72 + 0.20 * rnd(h, 4u)));
+    float speed = 1.12 * W / (cos(ang) * dur);
+    float run = min(lt, dur);
+    float2 head = start + dir * (speed * run);
+    float len = min(speed * run, 0.34 * W);
+    float2 tail = head - dir * len;
+    float2 ab = head - tail;
+    float s = saturate(dot(p - tail, ab) / max(dot(ab, ab), 0.001));
+    float dist = length(p - (tail + ab * s));
+    float fade = 1.0 - saturate((lt - dur) / 1.2);
+    float core = (1.0 - smoothstep(0.4 * U, 2.4 * U, dist)) * pow(s, 1.5);
+    float glow = 0.22 * (1.0 - smoothstep(0.0, 11.0 * U, dist)) * s * s;
+    return SHOOTING_STAR_COLOR * ((core * 1.25 + glow) * fade);
+}
+
+float3
+shooting_star(float2 p, float U, float W, float H, uint ts, float fr, float gate) {
+    // Every round of the build-up opens with the big meteor across the black
+    // sky, OPENING_DELAY seconds after the round has begun. No other shooting
+    // star shows up until the sky has started to fill.
     if (BUILDUP_PERIOD > 0u) {
         uint rp = round_len();
         float rt = float(ts % rp) + fr;
-        if (rt < OPENING_DELAY + 5.0) {
-            return streak(p, U, W, H, hash2(ts / rp, 4242u), rt - OPENING_DELAY, 0.0, 0.0);
+        float sc = opening_scale(float(rp));
+        if (rt < (OPENING_DELAY + OPENING_METEOR_DUR + 1.7) * sc) {
+            return opening_meteor(p, U, W, H, hash2(ts / rp, 4242u), (rt - OPENING_DELAY * sc) / sc);
         }
     }
+    if (gate <= 0.0) return float3(0.0);
 
     // Otherwise, now and then, at a random time within each period.
     uint P = fast_slot(uint(SHOOTING_STAR_PERIOD), 4.0);
     uint h = hash2(ts / P, 9001u);
     if (rnd(h, 0u) > 0.85) return float3(0.0);
     float t0 = rnd(h, 2u) * (float(P) - 3.0);      // start, seconds into this period
-    return streak(p, U, W, H, h, float(ts % P) + fr - t0, 0.0, 0.0);
+    return streak(p, U, W, H, h, float(ts % P) + fr - t0, 0.0, 0.0) * gate;
 }
 
 // ---------------------------------------------------------------------------
@@ -781,12 +820,12 @@ moon_phase(uint round_n) {
 // first part of every round, from the left or the right edge (chosen per round).
 // A scene can later pass its own horizon height instead of the skyline.
 float2
-moon_centre(float W, float H, float ph, uint round_n) {
-    float rise = smoothstep(MOON_RISE_START, MOON_RISE_END, ph);
+moon_centre(float W, float H, float ph, uint round_n, float rise, float set) {
     float side = rnd(hash2(round_n, 77u), 0u) < 0.5 ? -1.0 : 1.0;
     float x0 = side > 0.0 ? 0.86 : 0.14;
     float x1 = side > 0.0 ? 0.64 : 0.36;
     float y = lerp(MOON_Y_LOW, MOON_Y_HIGH, rise) + 0.06 * sin(3.14159265 * ph) * rise;
+    y = lerp(y, MOON_Y_LOW, set);   // at the end of the round it sets behind the skyline
     return float2(lerp(x0, x1, ph) * W, y * H);
 }
 
@@ -1271,7 +1310,7 @@ halloween(float2 p, float U, float W, float H, uint ts, float fr) {
             float u = lt / (b.dur - 2.0);
             if (u < 0.0 || u > 1.0) continue;
             float x = lerp(-8.0 * U, W + 8.0 * U, left ? 1.0 - u : u);
-            float y = H * (0.45 + 0.40 * rnd(b.h, 20u + i)) + sin(lt * 3.0 + float(i) * 2.0) * 4.0 * U;
+            float y = H * lerp(BAT_Y_MIN, BAT_Y_MAX, rnd(b.h, 20u + i)) + sin(lt * 3.0 + float(i) * 2.0) * 4.0 * U;
             float2 g = cell - floor(float2(x, y) / U);
             int lx = int(g.x) + 3;
             int row = 1 - int(g.y);
@@ -1379,25 +1418,33 @@ scene(float2 p, float2 vp, uint ts, float fr,
     float sgrowth = 2.0;
     float bgrowth = 2.0;
     float beacon_on = 1.0;
-    float aurora_gate = 1.0;
+    float act_gate = 1.0;      // 1 while things may happen in the sky, 0 in the dark opening and at the end
+    float moon_rise = 1.0;
+    float moon_set = 0.0;
     float click_vis = 1.0;  // how visible the click star is: it goes with the round
     float round_ph = 0.35;
     uint round_n = ts / 1800u;
     if (BUILDUP_PERIOD > 0u) {
         float period = float(round_len());
         float ph = (float(ts % round_len()) + fr) / period;
-        float rise_s = smoothstep(0.0, STARS_DONE, ph);
-        float rise_b = smoothstep(WINDOWS_START, WINDOWS_DONE, ph);
+        // The round opens in the dark, then the big meteor, and only then do the stars begin.
+        float sc = opening_scale(period);
+        float ph_s = (OPENING_DELAY + OPENING_METEOR_DUR) * sc / period;
+        float rise_s = smoothstep(ph_s, ph_s + STARS_DONE, ph);
+        float rise_b = smoothstep(ph_s + WINDOWS_START, ph_s + WINDOWS_DONE, ph);
         // Good night: at the end of a round the windows go out one by one, each at
         // its own moment, then the red light, and the stars stay the longest.
         float f = saturate((ph - FADE_START) / max(1.0 - FADE_START, 0.0001));
         sgrowth = rise_s * (1.0 - smoothstep(0.30, 1.0, f));
-        // The aurora leaves first, before the stars start to go out.
-        aurora_gate = rise_s * (1.0 - smoothstep(0.0, 0.25, f));
+        // Everything that comes and goes in the sky leaves first, before the stars start to go out,
+        // and the moon sets behind the skyline.
+        act_gate = smoothstep(0.3, 0.8, rise_s) * (1.0 - smoothstep(0.0, 0.15, f));
+        moon_rise = smoothstep(ph_s + MOON_RISE_START, ph_s + MOON_RISE_END, ph);
+        moon_set = smoothstep(0.0, 0.55, f);
         bgrowth = rise_b * (1.0 - smoothstep(0.0, 0.65, f));
         beacon_on = smoothstep(0.75, 1.0, rise_b) * (1.0 - smoothstep(0.55, 0.80, f));
         // The click star is gone while the sky is dark between rounds, and goes out with the stars.
-        click_vis = (1.0 - smoothstep(0.30, 1.0, f)) * smoothstep(OPENING_DELAY, OPENING_DELAY + 2.0, ph * period);
+        click_vis = (1.0 - smoothstep(0.30, 1.0, f)) * smoothstep(ph_s * period, ph_s * period + 2.0, ph * period);
         round_ph = ph;
         round_n = ts / round_len();
     }
@@ -1408,12 +1455,12 @@ scene(float2 p, float2 vp, uint ts, float fr,
 
     // Rain falls in front of everything, the skyline included.
     Event e_rain = make_event(ts, fr, RAIN_SLOT, RAIN_CHANCE, 90.0, 110.0, 5150u);
-    float rain_env = (SHOW_RAIN && e_rain.active) ? event_env(e_rain, 10.0) : 0.0;
+    float rain_env = (SHOW_RAIN && e_rain.active) ? event_env(e_rain, 10.0) * act_gate : 0.0;
     if (rain_env > 0.0) fx += rain(p, U, vp.y, e_rain.lt, rain_env);
 
     // The moon: where it is, how much it washes out the stars near it, and how
     // much the rain dims it.
-    float2 moon_c = moon_centre(vp.x, vp.y, round_ph, round_n);
+    float2 moon_c = moon_centre(vp.x, vp.y, round_ph, round_n, moon_rise, moon_set);
     if (SEASON == 5) moon_c.y *= 0.88;
     float moon_ph = SEASON == 5 ? 1.0 : moon_phase(round_n);
     float moon_R = SEASON == 5 ? 22.0 : moon_radius();
@@ -1421,7 +1468,7 @@ scene(float2 p, float2 vp, uint ts, float fr,
     float star_dim = (SHOW_MOON || SEASON == 5)
         ? 1.0 - moon_wash(p, U, moon_c, moon_R, MOON_WASH * moon_ph * moon_vis) : 1.0;
     star_dim *= 1.0 - STAR_RAIN_DIM * saturate(rain_env);
-    float sky_clear = 1.0 - saturate(rain_env);   // 0 under rain clouds
+    float sky_clear = (1.0 - saturate(rain_env)) * act_gate;   // 0 under rain clouds, and when the round is opening or ending
 
     bool covered = false;
     for (int layer = LAYERS - 1; layer >= 0; layer--) {
@@ -1438,25 +1485,26 @@ scene(float2 p, float2 vp, uint ts, float fr,
     if (!covered) {
         if (SHOW_THUNDER && rain_env > 0.0) fx += thunder(p, vp.x, vp.y, ts, fr, rain_env);
         fx += star_at(p, U, vp.y, ts, fr, sgrowth) * star_dim;
-        if (SHOW_SHOOTING_STAR) fx += shooting_star(p, U, vp.x, vp.y, ts, fr) * sky_clear;
+        if (SHOW_SHOOTING_STAR) fx += shooting_star(p, U, vp.x, vp.y, ts, fr, sky_clear);
         fx += command_star(p, U, vp.x, vp.y, ts, fr, cmd_running, cmd_age);
         if (SHOW_PLANE) fx += airplane(p, U, vp.x, vp.y, ts, fr) * sky_clear;
         fx += ufo(p, U, vp.x, vp.y, ts, fr) * sky_clear;
         Event e_aurora = make_event(ts, fr, AURORA_SLOT, min(AURORA_CHANCE * AURORA_RATE, 1.0), 180.0, 60.0, 9090u);
-        if (SHOW_AURORA && e_aurora.active) fx += aurora(p, vp.y, U, e_aurora.lt, event_env(e_aurora, 15.0) * aurora_gate * sky_clear, e_aurora.h);
+        if (SHOW_AURORA && e_aurora.active) fx += aurora(p, vp.y, U, e_aurora.lt, event_env(e_aurora, 15.0) * sky_clear, e_aurora.h);
         Event e_fire = make_event(ts, fr, FIREWORKS_SLOT, FIREWORKS_CHANCE, 40.0, 0.0, 4545u);
         if (SHOW_FIREWORKS && e_fire.active) fx += fireworks(p, U, vp.x, vp.y, e_fire.lt, e_fire.h) * sky_clear;
         if (SHOW_MOON && SEASON != 5) fx += moon(p, U, moon_c, moon_ph, moon_vis);
-        if (SEASON == 1) fx += santa(p, U, vp.x, vp.y, ts, fr) * sky_clear;
         if (SEASON == 2) fx += new_year_fireworks(p, U, vp.x, vp.y, ts, fr) * sky_clear;
         if (SEASON == 3) fx += valentine(p, U, vp.x, vp.y, ts, fr) * sky_clear;
         if (SEASON == 4) fx += tanabata(p, U, vp.x, vp.y, ts, fr, cyc_ph, min(sgrowth, 1.0)) * star_dim;
         if (SEASON == 5) fx += harvest_moon(p, U, moon_c, moon_vis);
-        if (SEASON == 7) fx += halloween(p, U, vp.x, vp.y, ts, fr);
+        if (SEASON == 7) fx += halloween(p, U, vp.x, vp.y, ts, fr) * act_gate;
         if (SEASON == 8) fx += (fireworks_festival(p, U, vp.x, vp.y, ts, fr) + meteor_shower(p, U, vp.x, vp.y, ts, fr)) * sky_clear;
     }
 
-    // In front of everything, the skyline included.
+    // In front of everything, the skyline included. The sleigh flies over the roofs
+    // and may cross right in front of the buildings.
+    if (SEASON == 1) fx += santa(p, U, vp.x, vp.y, ts, fr) * sky_clear;
     if (SEASON == 8 && FIREFLIES_IN_CITY) fx += fireflies(p, U, vp.y, ts, fr, min(sgrowth, 1.0));
     if (SEASON == 5) fx += susuki(p, U, vp.x, ts, fr, min(sgrowth, 1.0));
     if (SEASON == 6) fx += petals(p, U, vp.y, ts, fr, min(sgrowth, 1.0)) + sakura_branches(p, U, vp.x, vp.y, ts, fr, min(sgrowth, 1.0));
