@@ -137,8 +137,12 @@ static const float UFO_CHANCE = 0.012;      // 0 = never. 0.012 = about one ever
 
 // More sky events, same idea as the aeroplane and the UFO above.
 // Aurora: slow curtains of green light that turn violet higher up.
-static const uint AURORA_SLOT = 600u;       // seconds per slot
-static const float AURORA_CHANCE = 0.25;    // about once every 40 minutes, for 2 to 4 minutes
+static const uint AURORA_SLOT = 300u;       // seconds per slot
+static const float AURORA_CHANCE = 0.33;    // about once every 15 minutes, for 3 to 4 minutes
+// Scenes can raise this to make the aurora more common (3 = about every 5 minutes).
+static const float AURORA_RATE = 1.0;
+static const float AURORA_BRIGHTNESS = 0.22;   // it used to be 0.40
+static const float AURORA_SWAY = 1.0;          // how fast it moves: 1 = normal
 // Rain: thin slanted streaks falling over the whole window.
 static const uint RAIN_SLOT = 600u;
 static const float RAIN_CHANCE = 0.20;      // about once every 50 minutes, for 1.5 to 3 minutes
@@ -178,7 +182,8 @@ static const float HEART_SCALE = 1.3;       // size of the heart
 static const float PETAL_DENSITY = 0.35;     // Sakura: how many columns have a petal (0 to 1)
 
 static const float3 AURORA_LOW = float3(0.20, 1.00, 0.50);
-static const float3 AURORA_HIGH = float3(0.70, 0.30, 1.00);
+static const float3 AURORA_MID = float3(0.95, 0.30, 0.75);    // pink, where the green gives way
+static const float3 AURORA_HIGH = float3(1.00, 0.12, 0.15);   // red, at the top
 static const float3 MOON_COLOR = float3(1.00, 0.95, 0.80);
 static const float3 RAIN_COLOR = float3(0.55, 0.65, 0.85);
 static const float3 FIREWORK_COLORS[4] = {
@@ -612,15 +617,19 @@ float3
 aurora(float2 p, float H, float U, float lt, float env, uint h) {
     float x = p.x / U;
     float off = rnd(h, 5u) * 100.0;
-    float n1 = vnoise(x / 90.0 + lt * 0.05 + off, 11u);
-    float n2 = vnoise(x / 40.0 - lt * 0.08 + off, 12u);
+    float n1 = vnoise(x / 90.0 + lt * AURORA_SWAY * 0.09 + off, 11u);
+    float n2 = vnoise(x / 40.0 - lt * AURORA_SWAY * 0.14 + off, 12u);
     float base = H * (0.52 + 0.20 * (0.6 * n1 + 0.4 * n2));   // lower edge of the curtain
     float dy = (p.y - base) / H;
     if (dy < 0.0 || dy > 0.5) return float3(0.0);
     float ray = 0.45 + 0.55 * vnoise(x / 3.0 + lt * 0.6 + off, 13u);   // vertical streaks
     float prof = smoothstep(0.0, 0.015, dy) * exp(-dy * 9.0);
-    float3 col = lerp(AURORA_LOW, AURORA_HIGH, saturate(dy * 4.0));
-    return col * (prof * ray * env * 0.40);
+    float3 col = dy < 0.12 ? lerp(AURORA_LOW, AURORA_MID, smoothstep(0.02, 0.12, dy))
+                           : lerp(AURORA_MID, AURORA_HIGH, smoothstep(0.12, 0.32, dy));
+    // Ripples of brightness that travel along the curtain, and a slow breathing.
+    float ripple = 0.65 + 0.35 * sin(x * 0.06 - lt * AURORA_SWAY * 0.9 + off);
+    float breath = 0.80 + 0.20 * sin(lt * AURORA_SWAY * 0.35 + off);
+    return col * (prof * ray * ripple * breath * env * AURORA_BRIGHTNESS);
 }
 
 // Rain: thin slanted streaks falling over the whole window.
@@ -1245,7 +1254,8 @@ scene(float2 p, float2 vp, uint ts, float fr,
     float sgrowth = 2.0;
     float bgrowth = 2.0;
     float beacon_on = 1.0;
-    float click_vis = 1.0;   // how visible the click star is: it goes with the round
+    float aurora_gate = 1.0;
+    float click_vis = 1.0;  // how visible the click star is: it goes with the round
     float round_ph = 0.35;
     uint round_n = ts / 1800u;
     if (BUILDUP_PERIOD > 0u) {
@@ -1257,6 +1267,8 @@ scene(float2 p, float2 vp, uint ts, float fr,
         // its own moment, then the red light, and the stars stay the longest.
         float f = saturate((ph - FADE_START) / max(1.0 - FADE_START, 0.0001));
         sgrowth = rise_s * (1.0 - smoothstep(0.30, 1.0, f));
+        // The aurora leaves first, before the stars start to go out.
+        aurora_gate = rise_s * (1.0 - smoothstep(0.0, 0.25, f));
         bgrowth = rise_b * (1.0 - smoothstep(0.0, 0.65, f));
         beacon_on = smoothstep(0.75, 1.0, rise_b) * (1.0 - smoothstep(0.55, 0.80, f));
         // The click star is gone while the sky is dark between rounds, and goes out with the stars.
@@ -1302,8 +1314,8 @@ scene(float2 p, float2 vp, uint ts, float fr,
         fx += command_star(p, U, vp.x, vp.y, ts, fr, cmd_running, cmd_age);
         if (SHOW_PLANE) fx += airplane(p, U, vp.x, vp.y, ts, fr);
         fx += ufo(p, U, vp.x, vp.y, ts, fr);
-        Event e_aurora = make_event(ts, fr, AURORA_SLOT, AURORA_CHANCE, 120.0, 120.0, 9090u);
-        if (SHOW_AURORA && e_aurora.active) fx += aurora(p, vp.y, U, e_aurora.lt, event_env(e_aurora, 15.0), e_aurora.h);
+        Event e_aurora = make_event(ts, fr, AURORA_SLOT, min(AURORA_CHANCE * AURORA_RATE, 1.0), 180.0, 60.0, 9090u);
+        if (SHOW_AURORA && e_aurora.active) fx += aurora(p, vp.y, U, e_aurora.lt, event_env(e_aurora, 15.0) * aurora_gate, e_aurora.h);
         Event e_fire = make_event(ts, fr, FIREWORKS_SLOT, FIREWORKS_CHANCE, 40.0, 0.0, 4545u);
         if (SHOW_FIREWORKS && e_fire.active) fx += fireworks(p, U, vp.x, vp.y, e_fire.lt, e_fire.h);
         if (SHOW_MOON && SEASON != 5) fx += moon(p, U, moon_c, moon_ph, moon_vis);
