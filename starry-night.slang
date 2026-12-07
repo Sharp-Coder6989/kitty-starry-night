@@ -45,6 +45,7 @@ static const int PALETTE = 0;
 //   5 = Tsukimi   : a big harvest moon with a rabbit on it, and pampas grass
 //   6 = Sakura    : cherry petals drift down
 //   7 = Halloween : bats, a witch on her broom, and a vampire
+//   8 = Summer    : a fireworks festival, a meteor shower, and fireflies low over the ground
 static const int SEASON = 0;
 
 // Things in the sky, true = show, false = hide.
@@ -53,6 +54,7 @@ static const bool SHOW_SHOOTING_STAR = true;  // including the one that opens ea
 static const bool SHOW_PLANE = true;          // a distant aeroplane now and then
 static const bool SHOW_AURORA = true;         // rare, slow curtains of light
 static const bool SHOW_RAIN = true;           // rare, thin slanted streaks
+static const bool SHOW_THUNDER = true;        // while it rains, the sky now and then flashes softly (needs SHOW_RAIN)
 static const bool SHOW_FIREWORKS = true;      // rare, a small show far away
 static const bool SHOW_FLASHER = true;        // one red light blinking on a rooftop
 
@@ -159,6 +161,21 @@ static const float FIREWORK_Y_MAX = 0.54;
 static const float BIG_FIREWORK_CHANCE = 0.10;
 static const float FIREWORK_BIG_Y_MIN = 0.55;
 static const float FIREWORK_BIG_Y_MAX = 0.70;
+// Summer: a fireworks festival now and then, with a finale at the end.
+static const uint FESTIVAL_SLOT = 600u;
+static const float FESTIVAL_CHANCE = 0.50;
+static const float FINALE_SECONDS = 14.0;
+// Summer: a meteor shower now and then, a new shooting star every METEOR_INTERVAL seconds.
+static const uint METEOR_SLOT = 600u;
+static const float METEOR_CHANCE = 0.40;
+static const float METEOR_INTERVAL = 0.9;
+// Summer: fireflies stay in the lowest part of the window (fraction of its height).
+// Fireflies do not belong in a city, so they are off here. The countryside and
+// mountain scenes will turn them on.
+static const bool FIREFLIES_IN_CITY = false;
+static const float FIREFLY_Y_MAX = 0.20;
+static const float FIREFLY_DENSITY = 0.35;     // share of cells that hold one
+static const float3 FIREFLY_COLOR = float3(0.75, 1.00, 0.30);
 
 static const float MOON_RADIUS = 8.0;       // in scene pixels
 static const float MOON_RADIUS_HALLOWEEN = 11.0;
@@ -171,7 +188,15 @@ static const float MOON_RISE_END = 0.40;
 // How much the stars near the moon are washed out at full moon (0 to 1), and
 // how much rain dims the moon (0 to 1).
 static const float MOON_WASH = 0.85;
-static const float RAIN_MOON_DIM = 0.65;
+static const float RAIN_MOON_DIM = 0.92;
+// Rain is an overcast sky: the moon is nearly hidden (RAIN_MOON_DIM), the stars thin
+// out (STAR_RAIN_DIM), and everything high up (aurora, shooting stars, meteors,
+// fireworks, aeroplanes, the sleigh, the UFO) is gone. Fliers below the clouds stay.
+// Thunder: how bright the flash is, and how much the rain dims the stars (0 to 1).
+static const float THUNDER_BRIGHTNESS = 0.16;
+static const float STAR_RAIN_DIM = 0.80;
+static const float3 THUNDER_COLOR = float3(0.60, 0.70, 1.00);
+static const uint THUNDER_SLOT = 6u;          // seconds; each slot may hold one flash
 static const uint SANTA_SLOT = 120u;        // Christmas: how often the sleigh may come (seconds)
 static const float SANTA_CHANCE = 0.7;      // chance per slot
 static const uint VALENTINE_SLOT = 180u;    // Valentine: how often a heart may be drawn
@@ -349,13 +374,13 @@ star_at(float2 p, float U, float H, uint ts, float fr, float growth) {
 
 // One shooting star, described by the hash h, lt seconds after it started.
 float3
-streak(float2 p, float U, float W, float H, uint h, float lt) {
+streak(float2 p, float U, float W, float H, uint h, float lt, float fixed_sgn, float fixed_ang) {
     float dur = 0.35 + 0.70 * rnd(h, 1u);          // seconds the head travels
     if (lt < 0.0 || lt > dur + 0.5) return float3(0.0);
 
     float2 start = float2(rnd(h, 3u) * W, H * (0.40 + 0.55 * rnd(h, 4u)));
-    float ang = 0.1 + 0.5 * rnd(h, 5u);
-    float sgn = rnd(h, 6u) < 0.5 ? -1.0 : 1.0;
+    float ang = fixed_sgn != 0.0 ? fixed_ang + 0.12 * rnd(h, 5u) : 0.1 + 0.5 * rnd(h, 5u);
+    float sgn = fixed_sgn != 0.0 ? fixed_sgn : (rnd(h, 6u) < 0.5 ? -1.0 : 1.0);
     float2 dir = float2(sgn * cos(ang), -sin(ang));
     float speed = (500.0 + 900.0 * rnd(h, 7u)) * U;
 
@@ -382,7 +407,7 @@ shooting_star(float2 p, float U, float W, float H, uint ts, float fr) {
         uint rp = round_len();
         float rt = float(ts % rp) + fr;
         if (rt < OPENING_DELAY + 5.0) {
-            return streak(p, U, W, H, hash2(ts / rp, 4242u), rt - OPENING_DELAY);
+            return streak(p, U, W, H, hash2(ts / rp, 4242u), rt - OPENING_DELAY, 0.0, 0.0);
         }
     }
 
@@ -391,7 +416,7 @@ shooting_star(float2 p, float U, float W, float H, uint ts, float fr) {
     uint h = hash2(ts / P, 9001u);
     if (rnd(h, 0u) > 0.85) return float3(0.0);
     float t0 = rnd(h, 2u) * (float(P) - 3.0);      // start, seconds into this period
-    return streak(p, U, W, H, h, float(ts % P) + fr - t0);
+    return streak(p, U, W, H, h, float(ts % P) + fr - t0, 0.0, 0.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -632,6 +657,25 @@ aurora(float2 p, float H, float U, float lt, float env, uint h) {
     return col * (prof * ray * ripple * breath * env * AURORA_BRIGHTNESS);
 }
 
+// Thunder: while it rains the sky now and then lights up softly behind the
+// clouds, a quick flash and a weaker flicker after it. No bolt is drawn. Only
+// the sky is lit, so the buildings stay dark against it.
+float3
+thunder(float2 p, float W, float H, uint ts, float fr, float env) {
+    uint slot = ts / THUNDER_SLOT;
+    uint h = hash2(slot, 7070u);
+    if (rnd(h, 0u) > 0.55) return float3(0.0);
+    float local = float(ts % THUNDER_SLOT) + fr;
+    float dt = local - (0.3 + 3.5 * rnd(h, 1u));
+    if (dt < 0.0) return float3(0.0);
+    float pulse = exp(-dt * 6.0) + (dt > 0.25 ? 0.8 * exp(-(dt - 0.25) * 8.0) : 0.0);
+    float cx = rnd(h, 3u) * W;
+    float across = exp(-pow((p.x - cx) / (0.55 * W), 2.0));
+    float up = lerp(0.55, 1.0, saturate(p.y / H));
+    float cloud = 0.75 + 0.25 * vnoise(p.x / 90.0 + float(slot % 97u), 7071u);
+    return THUNDER_COLOR * (THUNDER_BRIGHTNESS * pulse * across * up * cloud * env);
+}
+
 // Rain: thin slanted streaks falling over the whole window.
 float3
 rain(float2 p, float U, float H, float lt, float env) {
@@ -659,10 +703,10 @@ rain(float2 p, float U, float H, float lt, float env) {
 // A show of fireworks far away: a new burst every 3 seconds, each one a ring of
 // sparks that spreads, sags and fades.
 float3
-burst(float2 p, float U, float W, float H, float age, uint hb) {
+burst(float2 p, float U, float W, float H, float age, uint hb, float bigp) {
     // Most are ordinary shells that burst low; now and then a big one goes off
     // higher, wider and slower, and lights up the sky around it for a moment.
-    bool big = rnd(hb, 5u) < BIG_FIREWORK_CHANCE;
+    bool big = rnd(hb, 5u) < bigp;
     float life = big ? 2.9 : 2.2;
     if (age < 0.0 || age > life) return float3(0.0);
     float cy = big ? lerp(FIREWORK_BIG_Y_MIN, FIREWORK_BIG_Y_MAX, rnd(hb, 1u))
@@ -704,7 +748,7 @@ fireworks(float2 p, float U, float W, float H, float lt, uint h) {
     float interval = 3.0;
     float k = floor(lt / interval);
     float age = lt - k * interval;
-    return burst(p, U, W, H, age, hash2(h, uint(k) + 100u));
+    return burst(p, U, W, H, age, hash2(h, uint(k) + 100u), BIG_FIREWORK_CHANCE);
 }
 
 // New Year: a burst every 0.8 seconds, so two or three are in the sky at once.
@@ -720,7 +764,7 @@ new_year_fireworks(float2 p, float U, float W, float H, uint ts, float fr) {
         float k = k0 - float(j);
         float age = tt - k * interval;
         uint n = uint(k + 4500.0) % 4500u;
-        acc += burst(p, U, W, H, age, hash2(0x4E59u, n + 100u));
+        acc += burst(p, U, W, H, age, hash2(0x4E59u, n + 100u), BIG_FIREWORK_CHANCE * 0.5);
     }
     return acc;
 }
@@ -791,7 +835,7 @@ command_star(float2 p, float U, float W, float H, uint ts, float fr, float runni
     if (running > 0.5 || age < 0.0) return float3(0.0);
     float t_event = float(ts) + fr - age;   // when it finished, the same on every frame
     uint h = hash2(uint(max(t_event, 0.0)), 5555u);
-    return streak(p, U, W, H, h, age);
+    return streak(p, U, W, H, h, age, 0.0, 0.0);
 }
 
 // A star that stays where the left mouse button was last pressed. kitty does
@@ -1240,6 +1284,87 @@ halloween(float2 p, float U, float W, float H, uint ts, float fr) {
 }
 
 // ---------------------------------------------------------------------------
+// Summer
+// ---------------------------------------------------------------------------
+
+// A fireworks festival: a burst every 1.6 s for a couple of minutes, then a
+// finale of bursts one after another, with many big shells.
+float3
+fireworks_festival(float2 p, float U, float W, float H, uint ts, float fr) {
+    Event e = make_event(ts, fr, FESTIVAL_SLOT, FESTIVAL_CHANCE, 150.0, 60.0, 8181u);
+    if (!e.active) return float3(0.0);
+    float finale_at = e.dur - FINALE_SECONDS;
+    float3 acc = float3(0.0);
+
+    float k0 = floor(e.lt / 1.6);
+    for (int j = 0; j < 3; j++) {
+        float k = k0 - float(j);
+        if (k < 0.0 || k * 1.6 >= finale_at) continue;
+        acc += burst(p, U, W, H, e.lt - k * 1.6, hash2(e.h, uint(k) + 300u), BIG_FIREWORK_CHANCE);
+    }
+    if (e.lt >= finale_at) {
+        float tf = e.lt - finale_at;
+        float f0 = floor(tf / 0.45);
+        for (int j = 0; j < 7; j++) {
+            float k = f0 - float(j);
+            if (k < 0.0) continue;
+            acc += burst(p, U, W, H, tf - k * 0.45, hash2(e.h, uint(k) + 9000u), 0.30);
+        }
+    }
+    return acc;
+}
+
+// A meteor shower: for a few minutes shooting stars keep coming, all from the
+// same direction, thinning out at both ends.
+float3
+meteor_shower(float2 p, float U, float W, float H, uint ts, float fr) {
+    Event e = make_event(ts, fr, METEOR_SLOT, METEOR_CHANCE, 150.0, 60.0, 6161u);
+    if (!e.active) return float3(0.0);
+    float env = event_env(e, 20.0);
+    float sgn = rnd(e.h, 7u) < 0.5 ? -1.0 : 1.0;
+    float ang = 0.20 + 0.25 * rnd(e.h, 8u);
+    float k0 = floor(e.lt / METEOR_INTERVAL);
+    float3 acc = float3(0.0);
+    for (int j = 0; j < 3; j++) {
+        float k = k0 - float(j);
+        if (k < 0.0) continue;
+        uint hm = hash2(e.h, uint(k) + 500u);
+        if (rnd(hm, 9u) > env) continue;   // thin out while it starts and ends
+        acc += streak(p, U, W, H, hm, e.lt - k * METEOR_INTERVAL, sgn, ang);
+    }
+    return acc;
+}
+
+// Fireflies: slow warm-green lights that drift low over the ground and blink.
+// Every cell of 34 by 34 scene pixels may hold one. They stay in the lowest part
+// of the window, in front of the skyline. The motion repeats every 600 s.
+float3
+fireflies(float2 p, float U, float H, uint ts, float fr, float vis) {
+    float CELL = 34.0;
+    float2 g = floor(p / U);
+    float2 cell = floor(g / CELL);
+    if ((cell.y + 1.0) * CELL * U > FIREFLY_Y_MAX * H) return float3(0.0);
+    uint hc = hash3(uint(int(cell.x) + 1024), uint(int(cell.y) + 1024), 8800u);
+    if (rnd(hc, 0u) > FIREFLY_DENSITY) return float3(0.0);
+
+    float t = float(ts % 600u) + fr;
+    float w = 0.0104720;   // one turn per 600 s
+    float k1 = 20.0 + floor(20.0 * rnd(hc, 1u));
+    float k2 = 20.0 + floor(20.0 * rnd(hc, 2u));
+    float2 base = float2(12.0 + 10.0 * rnd(hc, 3u), 12.0 + 10.0 * rnd(hc, 4u));
+    float2 pos = cell * CELL + base
+               + float2(sin(t * w * k1 + 6.2832 * rnd(hc, 5u)) * 10.0,
+                        sin(t * w * k2 + 6.2832 * rnd(hc, 6u)) * 6.0);
+    float2 d = g - floor(pos);
+    float bk = 150.0 + floor(150.0 * rnd(hc, 7u));   // a blink every 2 to 4 s
+    float on = smoothstep(0.2, 0.9, sin(t * w * bk + 6.2832 * rnd(hc, 8u)));
+    float a = 0.0;
+    if (d.x == 0.0 && d.y == 0.0) a = 1.0;
+    else if (abs(d.x) + abs(d.y) == 1.0) a = 0.25;
+    return FIREFLY_COLOR * (a * on * vis);
+}
+
+// ---------------------------------------------------------------------------
 // The whole scene
 // ---------------------------------------------------------------------------
 
@@ -1295,6 +1420,8 @@ scene(float2 p, float2 vp, uint ts, float fr,
     float moon_vis = min(sgrowth, 1.0) * (1.0 - RAIN_MOON_DIM * saturate(rain_env));
     float star_dim = (SHOW_MOON || SEASON == 5)
         ? 1.0 - moon_wash(p, U, moon_c, moon_R, MOON_WASH * moon_ph * moon_vis) : 1.0;
+    star_dim *= 1.0 - STAR_RAIN_DIM * saturate(rain_env);
+    float sky_clear = 1.0 - saturate(rain_env);   // 0 under rain clouds
 
     bool covered = false;
     for (int layer = LAYERS - 1; layer >= 0; layer--) {
@@ -1309,25 +1436,28 @@ scene(float2 p, float2 vp, uint ts, float fr,
 
     // The sky is only visible where no building is in front of it.
     if (!covered) {
+        if (SHOW_THUNDER && rain_env > 0.0) fx += thunder(p, vp.x, vp.y, ts, fr, rain_env);
         fx += star_at(p, U, vp.y, ts, fr, sgrowth) * star_dim;
-        if (SHOW_SHOOTING_STAR) fx += shooting_star(p, U, vp.x, vp.y, ts, fr);
+        if (SHOW_SHOOTING_STAR) fx += shooting_star(p, U, vp.x, vp.y, ts, fr) * sky_clear;
         fx += command_star(p, U, vp.x, vp.y, ts, fr, cmd_running, cmd_age);
-        if (SHOW_PLANE) fx += airplane(p, U, vp.x, vp.y, ts, fr);
-        fx += ufo(p, U, vp.x, vp.y, ts, fr);
+        if (SHOW_PLANE) fx += airplane(p, U, vp.x, vp.y, ts, fr) * sky_clear;
+        fx += ufo(p, U, vp.x, vp.y, ts, fr) * sky_clear;
         Event e_aurora = make_event(ts, fr, AURORA_SLOT, min(AURORA_CHANCE * AURORA_RATE, 1.0), 180.0, 60.0, 9090u);
-        if (SHOW_AURORA && e_aurora.active) fx += aurora(p, vp.y, U, e_aurora.lt, event_env(e_aurora, 15.0) * aurora_gate, e_aurora.h);
+        if (SHOW_AURORA && e_aurora.active) fx += aurora(p, vp.y, U, e_aurora.lt, event_env(e_aurora, 15.0) * aurora_gate * sky_clear, e_aurora.h);
         Event e_fire = make_event(ts, fr, FIREWORKS_SLOT, FIREWORKS_CHANCE, 40.0, 0.0, 4545u);
-        if (SHOW_FIREWORKS && e_fire.active) fx += fireworks(p, U, vp.x, vp.y, e_fire.lt, e_fire.h);
+        if (SHOW_FIREWORKS && e_fire.active) fx += fireworks(p, U, vp.x, vp.y, e_fire.lt, e_fire.h) * sky_clear;
         if (SHOW_MOON && SEASON != 5) fx += moon(p, U, moon_c, moon_ph, moon_vis);
-        if (SEASON == 1) fx += santa(p, U, vp.x, vp.y, ts, fr);
-        if (SEASON == 2) fx += new_year_fireworks(p, U, vp.x, vp.y, ts, fr);
-        if (SEASON == 3) fx += valentine(p, U, vp.x, vp.y, ts, fr);
+        if (SEASON == 1) fx += santa(p, U, vp.x, vp.y, ts, fr) * sky_clear;
+        if (SEASON == 2) fx += new_year_fireworks(p, U, vp.x, vp.y, ts, fr) * sky_clear;
+        if (SEASON == 3) fx += valentine(p, U, vp.x, vp.y, ts, fr) * sky_clear;
         if (SEASON == 4) fx += tanabata(p, U, vp.x, vp.y, ts, fr, cyc_ph, min(sgrowth, 1.0)) * star_dim;
         if (SEASON == 5) fx += harvest_moon(p, U, moon_c, moon_vis);
         if (SEASON == 7) fx += halloween(p, U, vp.x, vp.y, ts, fr);
+        if (SEASON == 8) fx += (fireworks_festival(p, U, vp.x, vp.y, ts, fr) + meteor_shower(p, U, vp.x, vp.y, ts, fr)) * sky_clear;
     }
 
     // In front of everything, the skyline included.
+    if (SEASON == 8 && FIREFLIES_IN_CITY) fx += fireflies(p, U, vp.y, ts, fr, min(sgrowth, 1.0));
     if (SEASON == 5) fx += susuki(p, U, vp.x, ts, fr, min(sgrowth, 1.0));
     if (SEASON == 6) fx += petals(p, U, vp.y, ts, fr, min(sgrowth, 1.0)) + sakura_branches(p, U, vp.x, vp.y, ts, fr, min(sgrowth, 1.0));
 
