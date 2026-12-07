@@ -88,6 +88,8 @@ static const uint STAR_LIFE_SPAN = 14u;
 static const float STAR_FADE = 1.0;
 // How strongly stars shimmer (0 = steady light, 1 = flicker down to black).
 static const float STAR_TWINKLE = 0.5;
+// How slowly a new star fades in while the sky fills up: smaller = slower.
+static const float STAR_JOIN_SOFTNESS = 8.0;
 
 // Skyline: height of the tallest buildings as a fraction of the window height.
 static const float BUILDING_MAX = 0.30;
@@ -123,9 +125,13 @@ static const float SHOOTING_STAR_PERIOD = 18.0;
 static const uint BUILDUP_PERIOD = 300u;
 // Fractions of a round: stars are complete at STARS_DONE, windows start at
 // WINDOWS_START and are complete at WINDOWS_DONE, the fade-out begins at FADE_START.
-static const float STARS_DONE = 0.10;
-static const float WINDOWS_START = 0.0;
-static const float WINDOWS_DONE = 0.15;
+static const float STARS_DONE = 0.14;
+static const float WINDOWS_START = 0.04;
+static const float WINDOWS_DONE = 0.26;
+// While the windows light up, the low ones come first (0 = in any order, 1 = strictly from the
+// ground up) and each fades in over about 1/WINDOW_JOIN_SOFTNESS of the build-up.
+static const float WINDOW_LOW_FIRST = 0.65;
+static const float WINDOW_JOIN_SOFTNESS = 8.0;
 static const float FADE_START = 0.93;
 // Seconds of empty dark sky at the start of a round, before its opening
 // shooting star. Only used when BUILDUP_PERIOD is not 0.
@@ -188,8 +194,8 @@ static const float MOON_RADIUS_HALLOWEEN = 11.0;
 // fraction of the window height, between these two points of the round (0 to 1).
 static const float MOON_Y_LOW = 0.04;
 static const float MOON_Y_HIGH = 0.68;
-static const float MOON_RISE_START = 0.02;
-static const float MOON_RISE_END = 0.40;
+static const float MOON_RISE_START = 0.26;   // after the skyline is built (WINDOWS_DONE)
+static const float MOON_RISE_END = 0.55;
 // How much the stars near the moon are washed out at full moon (0 to 1), and
 // how much rain dims the moon (0 to 1).
 static const float MOON_WASH = 0.85;
@@ -371,7 +377,9 @@ star_at(float2 p, float U, float H, uint ts, float fr, float growth) {
 
     float env = envelope(c.u, 0.0, 1.0, STAR_FADE, c.period);
     // Every cell joins in at its own fixed point of the build-up.
-    env *= saturate((growth - rnd(h, 9u)) * 20.0);
+    // The threshold leans towards 1 (square root), so only a few stars are there at
+    // first and the sky fills up gradually; each one also fades in slowly.
+    env *= saturate((growth - sqrt(rnd(h, 9u))) * STAR_JOIN_SOFTNESS);
     // Quick shimmer, a new random brightness ten times a second.
     uint tick = ts * 10u + uint(fr * 10.0);
     env *= lerp(1.0, rnd(hash2(h, tick)), STAR_TWINKLE);
@@ -424,14 +432,14 @@ opening_meteor(float2 p, float U, float W, float H, uint h, float lt) {
     float speed = 1.12 * W / (cos(ang) * dur);
     float run = min(lt, dur);
     float2 head = start + dir * (speed * run);
-    float len = min(speed * run, 0.34 * W);
+    float len = min(speed * run, 0.42 * W);
     float2 tail = head - dir * len;
     float2 ab = head - tail;
     float s = saturate(dot(p - tail, ab) / max(dot(ab, ab), 0.001));
     float dist = length(p - (tail + ab * s));
     float fade = 1.0 - saturate((lt - dur) / 1.2);
-    float core = (1.0 - smoothstep(0.4 * U, 2.4 * U, dist)) * pow(s, 1.5);
-    float glow = 0.22 * (1.0 - smoothstep(0.0, 11.0 * U, dist)) * s * s;
+    float core = (1.0 - smoothstep(0.6 * U, 3.8 * U, dist)) * pow(s, 1.5);
+    float glow = 0.28 * (1.0 - smoothstep(0.0, 17.0 * U, dist)) * s * s;
     return SHOOTING_STAR_COLOR * ((core * 1.25 + glow) * fade);
 }
 
@@ -553,7 +561,7 @@ struct LayerResult {
 };
 
 LayerResult
-eval_layer(int layer, float2 p, float U, float H, uint ts, float fr, float tsec, float growth, float beacon_on) {
+eval_layer(int layer, float2 p, float U, float H, uint ts, float fr, float tsec, float growth, float beacon_on, float low_first) {
     LayerResult r;
     r.inside = false;
     r.light = float3(0.0);
@@ -604,7 +612,12 @@ eval_layer(int layer, float2 p, float U, float H, uint ts, float fr, float tsec,
                         float a = rnd(hn, 1u) * 0.5;
                         float b = min(a + 0.35 + rnd(hn, 2u) * 0.40, 1.0);
                         float e = envelope(c.u, a, b, 0.8, c.period);
-                        float join = saturate((growth - rnd(wh, 9u)) * 20.0);
+                        // The low windows come first, so at the start a few lights near the ground
+                        // are hard to tell from stars, and the skyline grows upwards from there.
+                        float hf = saturate(yl / (BUILDING_MAX * H));
+                        float bias = WINDOW_LOW_FIRST * low_first;
+                        float thr = lerp(rnd(wh, 9u), hf, bias);
+                        float join = saturate((growth - thr * (1.0 - 1.0 / WINDOW_JOIN_SOFTNESS)) * WINDOW_JOIN_SOFTNESS);
                         r.light = WINDOW_COLOR * (e * LAYER_LIGHT[layer] * join);
                     }
                 }
@@ -1418,6 +1431,7 @@ scene(float2 p, float2 vp, uint ts, float fr,
     float sgrowth = 2.0;
     float bgrowth = 2.0;
     float beacon_on = 1.0;
+    float low_first = 1.0;     // 1 while the skyline builds up (low windows first), 0 once it starts to go out
     float act_gate = 1.0;      // 1 while things may happen in the sky, 0 in the dark opening and at the end
     float moon_rise = 1.0;
     float moon_set = 0.0;
@@ -1442,6 +1456,7 @@ scene(float2 p, float2 vp, uint ts, float fr,
         moon_rise = smoothstep(ph_s + MOON_RISE_START, ph_s + MOON_RISE_END, ph);
         moon_set = smoothstep(0.0, 0.55, f);
         bgrowth = rise_b * (1.0 - smoothstep(0.0, 0.65, f));
+        low_first = 1.0 - smoothstep(0.0, 0.02, f);
         beacon_on = smoothstep(0.75, 1.0, rise_b) * (1.0 - smoothstep(0.55, 0.80, f));
         // The click star is gone while the sky is dark between rounds, and goes out with the stars.
         click_vis = (1.0 - smoothstep(0.30, 1.0, f)) * smoothstep(ph_s * period, ph_s * period + 2.0, ph * period);
@@ -1464,7 +1479,7 @@ scene(float2 p, float2 vp, uint ts, float fr,
     if (SEASON == 5) moon_c.y *= 0.88;
     float moon_ph = SEASON == 5 ? 1.0 : moon_phase(round_n);
     float moon_R = SEASON == 5 ? 22.0 : moon_radius();
-    float moon_vis = min(sgrowth, 1.0) * (1.0 - RAIN_MOON_DIM * saturate(rain_env));
+    float moon_vis = min(sgrowth, 1.0) * smoothstep(0.0, 0.1, moon_rise) * (1.0 - RAIN_MOON_DIM * saturate(rain_env));
     float star_dim = (SHOW_MOON || SEASON == 5)
         ? 1.0 - moon_wash(p, U, moon_c, moon_R, MOON_WASH * moon_ph * moon_vis) : 1.0;
     star_dim *= 1.0 - STAR_RAIN_DIM * saturate(rain_env);
@@ -1472,7 +1487,7 @@ scene(float2 p, float2 vp, uint ts, float fr,
 
     bool covered = false;
     for (int layer = LAYERS - 1; layer >= 0; layer--) {
-        LayerResult r = eval_layer(layer, p, U, vp.y, ts, fr, tsec, bgrowth, beacon_on);
+        LayerResult r = eval_layer(layer, p, U, vp.y, ts, fr, tsec, bgrowth, beacon_on, low_first);
         fx += r.flash;
         if (r.inside) {
             fx += r.light;
