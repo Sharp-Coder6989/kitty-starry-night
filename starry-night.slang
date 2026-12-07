@@ -147,6 +147,14 @@ static const float RAIN_SLANT = 0.25;       // how much the streaks lean
 // Fireworks: a show far away, bursts every 3 seconds for about 40 seconds.
 static const uint FIREWORKS_SLOT = 900u;
 static const float FIREWORKS_CHANCE = 0.15; // about once every 100 minutes
+// Height of the bursts as a fraction of the window height (the tallest building
+// reaches BUILDING_MAX). Real shells burst at 300 to 800 m, so most of them stay low.
+static const float FIREWORK_Y_MIN = 0.34;
+static const float FIREWORK_Y_MAX = 0.54;
+// Now and then a big shell: higher, wider, with a glow. Chance per burst.
+static const float BIG_FIREWORK_CHANCE = 0.10;
+static const float FIREWORK_BIG_Y_MIN = 0.55;
+static const float FIREWORK_BIG_Y_MAX = 0.70;
 
 static const float MOON_RADIUS = 8.0;       // in scene pixels
 static const float MOON_RADIUS_HALLOWEEN = 11.0;
@@ -643,21 +651,31 @@ rain(float2 p, float U, float H, float lt, float env) {
 // sparks that spreads, sags and fades.
 float3
 burst(float2 p, float U, float W, float H, float age, uint hb) {
-    float life = 2.2;
+    // Most are ordinary shells that burst low; now and then a big one goes off
+    // higher, wider and slower, and lights up the sky around it for a moment.
+    bool big = rnd(hb, 5u) < BIG_FIREWORK_CHANCE;
+    float life = big ? 2.9 : 2.2;
     if (age < 0.0 || age > life) return float3(0.0);
-    float2 c = float2(W * (0.10 + 0.80 * rnd(hb, 0u)), H * (0.45 + 0.40 * rnd(hb, 1u)));
-    float R = 10.0 + 8.0 * rnd(hb, 2u);   // final radius in scene pixels
-    if (length(p - c) > (R + 12.0) * U * 1.2) return float3(0.0);
+    float cy = big ? lerp(FIREWORK_BIG_Y_MIN, FIREWORK_BIG_Y_MAX, rnd(hb, 1u))
+                   : lerp(FIREWORK_Y_MIN, FIREWORK_Y_MAX, rnd(hb, 1u));
+    float2 c = float2(W * (0.10 + 0.80 * rnd(hb, 0u)), H * cy);
+    float R = big ? 26.0 + 8.0 * rnd(hb, 2u) : 8.0 + 6.0 * rnd(hb, 2u);   // final radius in scene pixels
+    if (length(p - c) > (R * 1.8 + 12.0) * U * 1.2) return float3(0.0);
 
     float3 col = FIREWORK_COLORS[hb % 4u];
-    float r = R * (1.0 - exp(-age * 3.2));
-    float fall = 2.0 * age * age;
+    float r = R * (1.0 - exp(-age * (big ? 2.4 : 3.2)));
+    float fall = (big ? 3.0 : 2.0) * age * age;
     float fade = pow(saturate(1.0 - age / life), 1.5);
     float2 g = floor(p / U);
     float2 c0 = floor(c / U);
     float3 acc = float3(0.0);
-    for (uint s = 0u; s < 36u; s++) {
-        float a = 6.2831853 * (float(s) + 0.4 * rnd(hb, 10u + s)) / 36.0;
+    if (big) {
+        float glow = 0.07 * pow(saturate(1.0 - age / life), 2.0) * (1.0 - smoothstep(0.0, R * 1.8, length(g - c0)));
+        acc += col * glow;
+    }
+    uint nsp = big ? 72u : 36u;
+    for (uint s = 0u; s < nsp; s++) {
+        float a = 6.2831853 * (float(s) + 0.4 * rnd(hb, 10u + s)) / float(nsp);
         float rr = r * (0.40 + 0.60 * rnd(hb, 100u + s));   // sparks at different distances, like a ball
         float2 dir = float2(cos(a), sin(a));
         // The spark itself, and two dimmer pixels behind it as its trail.
@@ -702,6 +720,7 @@ new_year_fireworks(float2 p, float U, float W, float H, uint ts, float fr) {
 // the sky as it grows. vis fades it in and out together with the stars.
 float
 moon_phase(uint round_n) {
+    if (SEASON == 4) return 0.42;   // Tanabata falls on the 7th day of the old calendar: a half moon
     return MOON_PHASE >= 0.0 ? MOON_PHASE : 0.15 + 0.85 * rnd(hash2(round_n, 2024u));
 }
 
@@ -734,6 +753,7 @@ moon_colour() {
 float
 moon_wash(float2 p, float U, float2 c, float R, float strength) {
     float dist = length(floor(p / U) - floor(c / U));
+    if (dist < R && strength > 0.0) return 1.0;   // nothing shows through the moon itself
     return strength * (1.0 - smoothstep(R * 1.2, R * 7.0, dist));
 }
 
@@ -1290,7 +1310,7 @@ scene(float2 p, float2 vp, uint ts, float fr,
         if (SEASON == 1) fx += santa(p, U, vp.x, vp.y, ts, fr);
         if (SEASON == 2) fx += new_year_fireworks(p, U, vp.x, vp.y, ts, fr);
         if (SEASON == 3) fx += valentine(p, U, vp.x, vp.y, ts, fr);
-        if (SEASON == 4) fx += tanabata(p, U, vp.x, vp.y, ts, fr, cyc_ph, min(sgrowth, 1.0));
+        if (SEASON == 4) fx += tanabata(p, U, vp.x, vp.y, ts, fr, cyc_ph, min(sgrowth, 1.0)) * star_dim;
         if (SEASON == 5) fx += harvest_moon(p, U, moon_c, moon_vis);
         if (SEASON == 7) fx += halloween(p, U, vp.x, vp.y, ts, fr);
     }
